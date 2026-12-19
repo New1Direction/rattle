@@ -12,8 +12,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use crate::harness::{
-    ContractMode, HarnessKind, emit_c_contract_stmts, emit_harness_source,
-    emit_rust_contract_stmts,
+    ContractMode, HarnessKind, emit_c_contract_stmts, emit_harness_source, emit_rust_contract_stmts,
 };
 use crate::{
     Finding, Manifest, ToolPaths, load_and_verify_lock_pre, make_temp_dir, normalize_oracle_atom,
@@ -303,8 +302,7 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
                 }
                 for item in args[i].split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     let (f, p) = item.split_once('.').unwrap_or(("*", item));
-                    cli_byte_slices
-                        .push((f.trim().replace('-', "_"), p.trim().replace('-', "_")));
+                    cli_byte_slices.push((f.trim().replace('-', "_"), p.trim().replace('-', "_")));
                 }
             }
             "--contracts" => {
@@ -622,8 +620,10 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
     if let Some(hk) = emit_harness
         && matches!(
             (target, hk),
-            (ExtractTarget::Rust, HarnessKind::Kani | HarnessKind::Proptest)
-                | (ExtractTarget::C, HarnessKind::CFuzz)
+            (
+                ExtractTarget::Rust,
+                HarnessKind::Kani | HarnessKind::Proptest
+            ) | (ExtractTarget::C, HarnessKind::CFuzz)
         )
     {
         if target == ExtractTarget::C && hk == HarnessKind::CFuzz {
@@ -739,20 +739,20 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
         if let Some(hk) = emit_harness
             && !matches!(
                 (target, hk),
-                (ExtractTarget::Rust, HarnessKind::Kani | HarnessKind::Proptest)
-                    | (ExtractTarget::C, HarnessKind::CFuzz)
+                (
+                    ExtractTarget::Rust,
+                    HarnessKind::Kani | HarnessKind::Proptest
+                ) | (ExtractTarget::C, HarnessKind::CFuzz)
             )
         {
-            let ext = if hk == HarnessKind::CFuzz { "fuzz.c" } else { "harness.rs" };
+            let ext = if hk == HarnessKind::CFuzz {
+                "fuzz.c"
+            } else {
+                "harness.rs"
+            };
             let hpath = path.with_extension(ext);
-            let hsrc = emit_harness_source(
-                hk,
-                &ir,
-                word_bits,
-                max_input,
-                &manifest.param_bounds,
-                None,
-            );
+            let hsrc =
+                emit_harness_source(hk, &ir, word_bits, max_input, &manifest.param_bounds, None);
             let _ = fs::write(hpath, hsrc);
         }
         let wb_note = match proved_bounds {
@@ -2181,7 +2181,8 @@ fn match_sext_xor_bias(inner: &IrExpr, word_bits: u32) -> Option<IrExpr> {
         (IrExpr::NatLit(k), m) => (m, *k),
         _ => return None,
     };
-    if cval == bias8 && xconst == 128
+    if cval == bias8
+        && xconst == 128
         && let Some(raw) = match_bit_and_mask(masked_part, 255)
     {
         return Some(IrExpr::Unary(
@@ -2189,7 +2190,8 @@ fn match_sext_xor_bias(inner: &IrExpr, word_bits: u32) -> Option<IrExpr> {
             Box::new(specialize_word_wrapping_expr(raw, word_bits)),
         ));
     }
-    if cval == bias16 && xconst == 32768
+    if cval == bias16
+        && xconst == 32768
         && let Some(raw) = match_bit_and_mask(masked_part, 65535)
     {
         return Some(IrExpr::Unary(
@@ -2307,8 +2309,14 @@ fn promote_byte_slices(ir: &mut IrModule, manifest: &mut Manifest, max_input: u6
                     .byte_slices
                     .contains(&("*".to_string(), "_out".to_string()));
             let auto_ret = manifest.byte_abi
-                && tabulate_elem_bound(&f.body, &elem_bounds, &rom_max, max_input as u128, word_max)
-                    .is_some_and(|ub| ub <= 255);
+                && tabulate_elem_bound(
+                    &f.body,
+                    &elem_bounds,
+                    &rom_max,
+                    max_input as u128,
+                    word_max,
+                )
+                .is_some_and(|ub| ub <= 255);
             if explicit_ret || auto_ret {
                 f.ret = IrType::SliceByte;
             }
@@ -2331,8 +2339,9 @@ fn tabulate_elem_bound(
             tabulate_elem_bound(body, slice_bounds, rom_max, max_in, word_max)
         }
         IrExpr::Cond(_, t, f) => Some(
-            tabulate_elem_bound(t, slice_bounds, rom_max, max_in, word_max)?
-                .max(tabulate_elem_bound(f, slice_bounds, rom_max, max_in, word_max)?),
+            tabulate_elem_bound(t, slice_bounds, rom_max, max_in, word_max)?.max(
+                tabulate_elem_bound(f, slice_bounds, rom_max, max_in, word_max)?,
+            ),
         ),
         _ => None,
     }
@@ -2372,7 +2381,11 @@ fn quick_expr_ub(
                 Some(0)
             } else {
                 let bits = 128 - m.leading_zeros();
-                Some(if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 })
+                Some(if bits >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << bits) - 1
+                })
             }
         }
         IrExpr::Bin(BinOp::Mod, _, b) => match &**b {
@@ -2380,8 +2393,13 @@ fn quick_expr_ub(
             _ => None,
         },
         IrExpr::Cond(_, t, f) => Some(
-            quick_expr_ub(t, slice_bounds, rom_max, max_in, word_max)?
-                .max(quick_expr_ub(f, slice_bounds, rom_max, max_in, word_max)?),
+            quick_expr_ub(t, slice_bounds, rom_max, max_in, word_max)?.max(quick_expr_ub(
+                f,
+                slice_bounds,
+                rom_max,
+                max_in,
+                word_max,
+            )?),
         ),
         _ => None,
     }
@@ -2539,14 +2557,8 @@ pub(crate) fn emit_rust(
             .filter(|(_, t)| *t == IrType::SliceByte)
             .map(|(n, _)| n.clone())
             .collect();
-        let guard_stmts = emit_rust_contract_stmts(
-            f,
-            ir,
-            word_bits,
-            contracts,
-            max_input,
-            param_bounds,
-        );
+        let guard_stmts =
+            emit_rust_contract_stmts(f, ir, word_bits, contracts, max_input, param_bounds);
         let guard_prefix = if guard_stmts.is_empty() {
             String::new()
         } else {
@@ -2653,7 +2665,9 @@ fn emit_rust_expr(e: &IrExpr, proved_oob: bool, byte_params: &BTreeSet<String>) 
         IrExpr::BoolLit(b) => b.to_string(),
         IrExpr::Var(v) => v.clone(),
         IrExpr::EnumLit { enum_name, variant } => format!("{enum_name}::{variant}"),
-        IrExpr::Field(base, f) => format!("({}).{f}", emit_rust_expr(base, proved_oob, byte_params)),
+        IrExpr::Field(base, f) => {
+            format!("({}).{f}", emit_rust_expr(base, proved_oob, byte_params))
+        }
         IrExpr::NoneLit(_) => "None".to_string(),
         IrExpr::SomeVal(v) => format!("Some({})", emit_rust_expr(v, proved_oob, byte_params)),
         IrExpr::Not(v) => format!("!({})", emit_rust_expr(v, proved_oob, byte_params)),
@@ -2782,7 +2796,9 @@ fn emit_rust_expr(e: &IrExpr, proved_oob: bool, byte_params: &BTreeSet<String>) 
                 let ie = emit_rust_expr(idx, false, byte_params);
                 let de = emit_rust_expr(default, false, byte_params);
                 if is_b {
-                    format!("{slice_var}.get(({ie}) as usize).map(|&_b| _b as Word).unwrap_or({de})")
+                    format!(
+                        "{slice_var}.get(({ie}) as usize).map(|&_b| _b as Word).unwrap_or({de})"
+                    )
                 } else {
                     format!("{slice_var}.get(({ie}) as usize).copied().unwrap_or({de})")
                 }
@@ -4242,7 +4258,9 @@ fn emit_c_expr(
                 let itmp = fresh_tmp(tmp_id);
                 stmts.push(format!("rg_word_t {itmp} = {ie};"));
                 if is_b {
-                    format!("({itmp} < {slice_var}_len ? ((rg_word_t){slice_var}[{itmp}]) : ({de}))")
+                    format!(
+                        "({itmp} < {slice_var}_len ? ((rg_word_t){slice_var}[{itmp}]) : ({de}))"
+                    )
                 } else {
                     format!("({itmp} < {slice_var}_len ? {slice_var}[{itmp}] : ({de}))")
                 }
@@ -5076,8 +5094,7 @@ fn sample_arg(
             };
             let host_pool_s = format!("(&kInPool[{off}]), ((rg_word_t){len}UL)");
             let py = crate::python_target::format_py_sample_arg(ty, "", None, Some(&vals), None);
-            let js =
-                crate::wasm_target::format_js_sample_arg(ty, word_bits, "", None, Some(&vals));
+            let js = crate::wasm_target::format_js_sample_arg(ty, word_bits, "", None, Some(&vals));
             SampledArg {
                 antt: antt_s,
                 rust: rust_s,
@@ -5146,8 +5163,7 @@ fn sample_arg(
             };
             let host_pool_s = format!("(&kInBytePool[{off}]), ((rg_word_t){len}UL)");
             let py = crate::python_target::format_py_sample_arg(ty, "", None, Some(&vals), None);
-            let js =
-                crate::wasm_target::format_js_sample_arg(ty, word_bits, "", None, Some(&vals));
+            let js = crate::wasm_target::format_js_sample_arg(ty, word_bits, "", None, Some(&vals));
             SampledArg {
                 antt: antt_s,
                 rust: rust_s,
@@ -5477,7 +5493,9 @@ fn run_metal_or_c_fuzz_binary(
             "        NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *psos = [NSMutableDictionary dictionary];\n",
         );
         grid_dispatch_cpp.push_str("        rg_word_t _gscratch[1] = { 0 };\n");
-        grid_dispatch_cpp.push_str("        uint8_t _gbscratch[1] = { 0 };\n        (void)_gscratch; (void)_gbscratch;\n");
+        grid_dispatch_cpp.push_str(
+            "        uint8_t _gbscratch[1] = { 0 };\n        (void)_gscratch; (void)_gbscratch;\n",
+        );
         for job in grid_jobs {
             grid_dispatch_cpp.push_str("        {\n");
             grid_dispatch_cpp.push_str(&format!(
@@ -6122,10 +6140,7 @@ struct WbObligation {
     antt_decl: String,
 }
 
-fn rewrite_roms_to_slice_vars(
-    e: &IrExpr,
-    used_roms: &mut BTreeMap<String, u64>,
-) -> IrExpr {
+fn rewrite_roms_to_slice_vars(e: &IrExpr, used_roms: &mut BTreeMap<String, u64>) -> IrExpr {
     match e {
         IrExpr::RomGetOr {
             table,
@@ -6389,7 +6404,9 @@ fn verify_word_bounds_in_antt(
                     let eh = format!("_hbselem_{idx_p}");
                     ctx.binders.push((
                         eh.clone(),
-                        format!("(_j _d : ℕ) → _d ≤ {elem_bound} → get_or {safe_p} _j _d ≤ {elem_bound}"),
+                        format!(
+                            "(_j _d : ℕ) → _d ≤ {elem_bound} → get_or {safe_p} _j _d ≤ {elem_bound}"
+                        ),
                     ));
                     ctx.slice_len_upper
                         .insert(safe_p.clone(), slen_bound as u128);
@@ -7932,13 +7949,7 @@ fn emit_wb_proof_term(
     let mut hints: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut memo: BTreeMap<String, String> = BTreeMap::new();
     let root_deps = collect_poly_subbounds(
-        &unrolled,
-        true,
-        ctx,
-        rec_map,
-        fn_ret_map,
-        &mut hints,
-        &mut memo,
+        &unrolled, true, ctx, rec_map, fn_ret_map, &mut hints, &mut memo,
     );
 
     let mut out = String::new();
@@ -8369,7 +8380,9 @@ fn render_antt_expr(
                 }
                 UnaryOp::Sext16 => {
                     let bias16 = word_max - 32767;
-                    format!("(bit_and ((bit_xor (bit_and {va} 65535) 32768) + {bias16}) {word_max})")
+                    format!(
+                        "(bit_and ((bit_xor (bit_and {va} 65535) 32768) + {bias16}) {word_max})"
+                    )
                 }
             }
         }

@@ -95,12 +95,7 @@ impl ArgVal {
             Self::Enum(en, _, vn) => format!("{en}::{vn}"),
             Self::Slice { vals, is_byte } => {
                 let tag = if *is_byte { "u8" } else { "Word" };
-                format!(
-                    "&[{}; {}] {:?}",
-                    tag,
-                    vals.len(),
-                    vals
-                )
+                format!("&[{}; {}] {:?}", tag, vals.len(), vals)
             }
             Self::Record(rn, fs) => {
                 let inner = fs
@@ -322,8 +317,7 @@ pub(crate) fn cmd_audit(args: &[String]) -> ExitCode {
                 }
                 for item in args[i].split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     let (f, p) = item.split_once('.').unwrap_or(("*", item));
-                    cli_byte_slices
-                        .push((f.trim().replace('-', "_"), p.trim().replace('-', "_")));
+                    cli_byte_slices.push((f.trim().replace('-', "_"), p.trim().replace('-', "_")));
                 }
             }
             "--json" => json_mode = true,
@@ -666,11 +660,7 @@ pub(crate) fn cmd_audit(args: &[String]) -> ExitCode {
             elapsed
         );
     } else {
-        println!(
-            "PASS  {} [AUDIT]  ({:.2}s)",
-            legacy_path.display(),
-            elapsed
-        );
+        println!("PASS  {} [AUDIT]  ({:.2}s)", legacy_path.display(), elapsed);
         println!(
             "  [ok] LEGACY_AUDIT: {}/{} boundary + fuzz vector(s) across `{}` matched proved AnTT spec `{}`",
             cases.len(),
@@ -696,8 +686,7 @@ fn legacy_defines_fn(src: &str, fn_name: &str) -> bool {
         }
         if let Some(pos) = t.find(fn_name) {
             let before_ok = pos == 0
-                || !t.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                    && t.as_bytes()[pos - 1] != b'_';
+                || !t.as_bytes()[pos - 1].is_ascii_alphanumeric() && t.as_bytes()[pos - 1] != b'_';
             let after = t[pos + fn_name.len()..].trim_start();
             if before_ok && after.starts_with('(') {
                 return true;
@@ -789,13 +778,9 @@ fn sample_single_val(
         IrType::SliceNat | IrType::SliceByte => {
             let is_byte = *ty == IrType::SliceByte;
             let elem_cap = if is_byte { bound.min(255) } else { bound };
-            let slen_cap = lookup_param_bound(
-                param_bounds,
-                fn_name,
-                &format!("{prefix}.len"),
-                max_input,
-            )
-            .min(32) as usize;
+            let slen_cap =
+                lookup_param_bound(param_bounds, fn_name, &format!("{prefix}.len"), max_input)
+                    .min(32) as usize;
             let len = match case_i {
                 0 => 0,
                 1 => 1.min(slen_cap),
@@ -867,12 +852,10 @@ fn evaluate_ref_and_legacy(
     sandbox: &Path,
 ) -> Result<(Vec<String>, LegacyRunOutcome, f64, f64), String> {
     match lang {
-        LegacyLang::C => evaluate_c_audit(
-            legacy_src, ir, word_bits, cases, rec_map, sandbox,
-        ),
-        LegacyLang::Rust => evaluate_rust_audit(
-            legacy_src, ir, word_bits, cases, rec_map, enum_map, sandbox,
-        ),
+        LegacyLang::C => evaluate_c_audit(legacy_src, ir, word_bits, cases, rec_map, sandbox),
+        LegacyLang::Rust => {
+            evaluate_rust_audit(legacy_src, ir, word_bits, cases, rec_map, enum_map, sandbox)
+        }
     }
 }
 
@@ -907,11 +890,7 @@ fn format_c_audit_stmt(
     }
 }
 
-fn wrap_c_audit_to_u64(
-    expr: &str,
-    ty: &IrType,
-    rec_map: &BTreeMap<String, IrRecord>,
-) -> String {
+fn wrap_c_audit_to_u64(expr: &str, ty: &IrType, rec_map: &BTreeMap<String, IrRecord>) -> String {
     match ty {
         IrType::Nat | IrType::Enum(_) | IrType::SliceNat | IrType::SliceByte => {
             format!("((uint64_t)({expr}))")
@@ -979,7 +958,10 @@ fn evaluate_c_audit(
             } else {
                 format!("{}, ", ca.join(", "))
             };
-            format!("{out_ty} _bb[256]; volatile uint64_t _bs = 0; for (int _bi = 0; _bi < 50000; _bi++) _bs += (uint64_t){}({pfx}_bb, 256);", bf.name)
+            format!(
+                "{out_ty} _bb[256]; volatile uint64_t _bs = 0; for (int _bi = 0; _bi < 50000; _bi++) _bs += (uint64_t){}({pfx}_bb, 256);",
+                bf.name
+            )
         } else {
             format!(
                 "volatile uint64_t _bs = 0; for (int _bi = 0; _bi < 50000; _bi++) _bs += {};",
@@ -1109,7 +1091,12 @@ fn evaluate_c_audit(
             0.0,
         ));
     }
-    Ok((ref_lines, LegacyRunOutcome::Completed(leg_lines), ref_ns, leg_ns))
+    Ok((
+        ref_lines,
+        LegacyRunOutcome::Completed(leg_lines),
+        ref_ns,
+        leg_ns,
+    ))
 }
 
 fn evaluate_rust_audit(
@@ -1170,7 +1157,10 @@ fn evaluate_rust_audit(
     leg_wrapped.push_str(legacy_src);
     fs::write(sandbox.join("legacy_user.rs"), &leg_wrapped).map_err(|e| e.to_string())?;
 
-    let build_rust_driver = |mod_file: &str, out_bin: &str, opt_flags: &[&str]| -> Result<(Vec<String>, LegacyRunOutcome, f64), String> {
+    let build_rust_driver = |mod_file: &str,
+                             out_bin: &str,
+                             opt_flags: &[&str]|
+     -> Result<(Vec<String>, LegacyRunOutcome, f64), String> {
         let mut stmts = Vec::with_capacity(cases.len());
         for (f, args) in cases {
             let rargs: Vec<String> = args.iter().map(|a| a.to_rust("_tgt")).collect();
@@ -1200,14 +1190,30 @@ fn evaluate_rust_audit(
         let bench_stmt = if let Some((bf, bargs)) = cases.first() {
             let rargs: Vec<String> = bargs.iter().map(|a| a.to_rust("_tgt")).collect();
             if bf.ret.is_slice() {
-                let ez = if bf.ret == IrType::SliceByte { "0u8" } else { "0 as _tgt::Word" };
-                let pfx = if rargs.is_empty() { String::new() } else { format!("{}, ", rargs.join(", ")) };
+                let ez = if bf.ret == IrType::SliceByte {
+                    "0u8"
+                } else {
+                    "0 as _tgt::Word"
+                };
+                let pfx = if rargs.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}, ", rargs.join(", "))
+                };
                 format!(
                     "let mut _bb = [{ez}; 256]; let mut _acc: u64 = 0; for _ in 0..50000 {{ _acc = _acc.wrapping_add(std::hint::black_box(_tgt::{}({pfx}std::hint::black_box(&mut _bb))) as u64); }} std::hint::black_box(_acc);",
                     bf.name
                 )
             } else {
-                let call = format!("_tgt::{}({})", bf.name, rargs.iter().map(|a| format!("std::hint::black_box({a})")).collect::<Vec<_>>().join(", "));
+                let call = format!(
+                    "_tgt::{}({})",
+                    bf.name,
+                    rargs
+                        .iter()
+                        .map(|a| format!("std::hint::black_box({a})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
                 format!("for _ in 0..50000 {{ std::hint::black_box({call}); }}")
             }
         } else {
@@ -1236,7 +1242,9 @@ fn evaluate_rust_audit(
                 String::from_utf8_lossy(&comp.stderr).trim()
             ));
         }
-        let run = Command::new(&bin_path).output().map_err(|e| e.to_string())?;
+        let run = Command::new(&bin_path)
+            .output()
+            .map_err(|e| e.to_string())?;
         let lines: Vec<String> = String::from_utf8_lossy(&run.stdout)
             .lines()
             .map(str::trim)
@@ -1248,7 +1256,11 @@ fn evaluate_rust_audit(
         if !run.status.success() {
             let panic_line = stderr
                 .lines()
-                .find(|l| l.contains("panicked at") || l.contains("overflow") || l.contains("out of bounds"))
+                .find(|l| {
+                    l.contains("panicked at")
+                        || l.contains("overflow")
+                        || l.contains("out of bounds")
+                })
                 .unwrap_or(stderr.trim())
                 .to_string();
             Ok((

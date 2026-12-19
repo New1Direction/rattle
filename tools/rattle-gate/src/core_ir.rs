@@ -654,10 +654,7 @@ fn parse_and_lower_core_fns(
     let mut skipped: Vec<(String, String)> = Vec::new();
 
     // Collect all local definition names so compile-time ROM table evaluation can unfold helpers
-    let all_impl_def_names: Vec<String> = raw_defs
-        .iter()
-        .map(|(nm, _, _, _)| nm.clone())
-        .collect();
+    let all_impl_def_names: Vec<String> = raw_defs.iter().map(|(nm, _, _, _)| nm.clone()).collect();
 
     for (raw_name, is_poly, sig_str, body_str) in raw_defs {
         let is_pub = pub_surface_names.is_empty() || pub_surface_names.contains(&raw_name);
@@ -885,7 +882,11 @@ fn eval_rom_table_via_antt_nf(
     }
     let mut vals = Vec::with_capacity(atoms.len());
     for a in atoms {
-        let t = a.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        let t = a
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim();
         vals.push(t.parse::<u64>().ok()?);
     }
     Some(vals)

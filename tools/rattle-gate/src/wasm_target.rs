@@ -523,7 +523,14 @@ pub(crate) fn emit_wasm_artifacts(
         push_section(&mut wasm, 11, &sec_data);
     }
 
-    let wat_text = emit_wat_summary(ir, &layouts, proved_bounds, contracts, min_pages, wasm.len());
+    let wat_text = emit_wat_summary(
+        ir,
+        &layouts,
+        proved_bounds,
+        contracts,
+        min_pages,
+        wasm.len(),
+    );
     let mjs_text = emit_mjs_wrapper(
         ir,
         stem,
@@ -596,11 +603,13 @@ fn compile_fn_wasm(
         b.var_tys.insert(pname.clone(), pty.clone());
         match pty {
             IrType::SliceNat => {
-                b.slice_locals.insert(pname.clone(), (cursor, cursor + 1, false));
+                b.slice_locals
+                    .insert(pname.clone(), (cursor, cursor + 1, false));
                 cursor += 2;
             }
             IrType::SliceByte => {
-                b.slice_locals.insert(pname.clone(), (cursor, cursor + 1, true));
+                b.slice_locals
+                    .insert(pname.clone(), (cursor, cursor + 1, true));
                 cursor += 2;
             }
             _ => {
@@ -725,12 +734,8 @@ fn emit_wasm_contract_guards(
                 }
             }
             IrType::SliceNat | IrType::SliceByte => {
-                let slen_bound = lookup_param_bound(
-                    param_bounds,
-                    &f.name,
-                    &format!("{pname}.len"),
-                    max_input,
-                );
+                let slen_bound =
+                    lookup_param_bound(param_bounds, &f.name, &format!("{pname}.len"), max_input);
                 if let Some(&(ptr_loc, len_loc, is_byte)) = b.slice_locals.get(pname) {
                     if slen_bound < (u32::MAX as u64) {
                         b.emit_local_get(len_loc);
@@ -938,7 +943,13 @@ fn emit_wasm_tabulate(
             b.code.push(0x0B); // end loop
             b.code.push(0x0B); // end block
 
-            restore_binding(&mut b.var_locals, &mut b.var_tys, idx_var, prev_loc, prev_ty);
+            restore_binding(
+                &mut b.var_locals,
+                &mut b.var_tys,
+                idx_var,
+                prev_loc,
+                prev_ty,
+            );
             Ok(n_loc)
         }
         _ => Err("unsupported non-tabulate slice return expression in Wasm emitter".to_string()),
@@ -997,7 +1008,8 @@ fn emit_wasm_expr(
             Ok(())
         }
         IrExpr::Field(base, fname) => {
-            let base_ty = infer_c_expr_type(base, &layouts.rec_map, &layouts.fn_ret_map, &b.var_tys);
+            let base_ty =
+                infer_c_expr_type(base, &layouts.rec_map, &layouts.fn_ret_map, &b.var_tys);
             let IrType::Record(rname) = base_ty else {
                 return Err(format!("field projection `.{fname}` on non-record in Wasm"));
             };
@@ -1007,9 +1019,9 @@ fn emit_wasm_expr(
             Ok(())
         }
         IrExpr::NoneLit(hint) => {
-            let opt_ty = expected_ty.cloned().unwrap_or_else(|| {
-                IrType::Option(Box::new(hint.clone().unwrap_or(IrType::Nat)))
-            });
+            let opt_ty = expected_ty
+                .cloned()
+                .unwrap_or_else(|| IrType::Option(Box::new(hint.clone().unwrap_or(IrType::Nat))));
             let sz = layouts.mem_size(&opt_ty);
             let ptr_loc = b.emit_stack_alloc(sz);
             for off in (0..sz).step_by(4) {
@@ -1119,7 +1131,12 @@ fn emit_wasm_expr(
                 _ => IrType::Nat,
             };
             let res_ty = expected_ty.cloned().unwrap_or_else(|| {
-                infer_c_expr_type(none_branch, &layouts.rec_map, &layouts.fn_ret_map, &b.var_tys)
+                infer_c_expr_type(
+                    none_branch,
+                    &layouts.rec_map,
+                    &layouts.fn_ret_map,
+                    &b.var_tys,
+                )
             });
             let res_vt = layouts.valtype(&res_ty);
 
@@ -1140,7 +1157,13 @@ fn emit_wasm_expr(
             let prev_loc = b.var_locals.insert(some_var.clone(), sv_loc);
             let prev_ty = b.var_tys.insert(some_var.clone(), inner_ty);
             emit_wasm_expr(b, some_branch, Some(&res_ty), layouts)?;
-            restore_binding(&mut b.var_locals, &mut b.var_tys, some_var, prev_loc, prev_ty);
+            restore_binding(
+                &mut b.var_locals,
+                &mut b.var_tys,
+                some_var,
+                prev_loc,
+                prev_ty,
+            );
             b.code.push(0x05); // else
             emit_wasm_expr(b, none_branch, Some(&res_ty), layouts)?;
             b.code.push(0x0B); // end
@@ -1295,8 +1318,20 @@ fn emit_wasm_expr(
             b.code.push(0x0B); // end loop
             b.code.push(0x0B); // end block
 
-            restore_binding(&mut b.var_locals, &mut b.var_tys, acc_var, prev_aloc, prev_aty);
-            restore_binding(&mut b.var_locals, &mut b.var_tys, idx_var, prev_iloc, prev_ity);
+            restore_binding(
+                &mut b.var_locals,
+                &mut b.var_tys,
+                acc_var,
+                prev_aloc,
+                prev_aty,
+            );
+            restore_binding(
+                &mut b.var_locals,
+                &mut b.var_tys,
+                idx_var,
+                prev_iloc,
+                prev_ity,
+            );
 
             b.emit_local_get(acc_loc);
             Ok(())
@@ -1449,7 +1484,11 @@ fn emit_wasm_expr(
             let Some(&callee_idx) = b.fn_indices.get(fname) else {
                 return Err(format!("unknown callee `{fname}` in Wasm emitter"));
             };
-            let ret_ty = layouts.fn_ret_map.get(fname).cloned().unwrap_or(IrType::Nat);
+            let ret_ty = layouts
+                .fn_ret_map
+                .get(fname)
+                .cloned()
+                .unwrap_or(IrType::Nat);
             for arg in args {
                 if let IrExpr::Var(sv) = arg
                     && let Some(&(ploc, lloc, _)) = b.slice_locals.get(sv)
@@ -1472,9 +1511,9 @@ fn emit_wasm_expr(
             }
             Ok(())
         }
-        IrExpr::TabulateRange { .. } => {
-            Err("nested `tabulate_range` expression not supported inside scalar expression".to_string())
-        }
+        IrExpr::TabulateRange { .. } => Err(
+            "nested `tabulate_range` expression not supported inside scalar expression".to_string(),
+        ),
     }
 }
 
@@ -1988,7 +2027,10 @@ function _allocByteSlice(ex, xs, name) {
             let read_expr = js_read_at(fty, &format!("ptr + {foff}"), layouts);
             out.push_str(&format!("    {fnm}: {read_expr},\n"));
         }
-        out.push_str(&format!("  }};\n}}\nconst _SIZE_REC_{} = {sz};\n", rec.name));
+        out.push_str(&format!(
+            "  }};\n}}\nconst _SIZE_REC_{} = {sz};\n",
+            rec.name
+        ));
     }
 
     for f in &ir.fns {
@@ -2022,7 +2064,9 @@ function _allocByteSlice(ex, xs, name) {
             }
             match pty {
                 IrType::Nat => {
-                    out.push_str(&format!("    const _a_{pname} = _toWord({pname}, \"{pname}\");\n"));
+                    out.push_str(&format!(
+                        "    const _a_{pname} = _toWord({pname}, \"{pname}\");\n"
+                    ));
                     call_args.push(format!("_a_{pname}"));
                 }
                 IrType::Bool => {
@@ -2057,8 +2101,7 @@ function _allocByteSlice(ex, xs, name) {
                     let opt_ty = IrType::Option(inner.clone());
                     let sz = layouts.mem_size(&opt_ty);
                     let voff = layouts.option_value_offset(inner);
-                    let write_inner =
-                        js_write_at(inner, &format!("_p_{pname} + {voff}"), pname);
+                    let write_inner = js_write_at(inner, &format!("_p_{pname} + {voff}"), pname);
                     out.push_str(&format!(
                         "    const _p_{pname} = _alloc(ex, {sz});\n    {{ const dv = new DataView(ex.memory.buffer); if ({pname} === null || {pname} === undefined) {{ dv.setUint32(_p_{pname}, 0, true); }} else {{ dv.setUint32(_p_{pname}, 1, true); {write_inner} }} }}\n"
                     ));
@@ -2213,7 +2256,10 @@ fn emit_dts_declarations(ir: &IrModule, layouts: &TypeLayouts) -> String {
     let is_64 = layouts.word_bits == 64;
     let mut out = String::new();
     out.push_str("// @generated by `rattle-gate extract --target wasm`\n");
-    out.push_str(&format!("export declare const WORD_BITS: {};\n", layouts.word_bits));
+    out.push_str(&format!(
+        "export declare const WORD_BITS: {};\n",
+        layouts.word_bits
+    ));
     out.push_str(&format!(
         "export declare const WORD_MAX: {};\n",
         if is_64 { "bigint" } else { "number" }
@@ -2234,7 +2280,10 @@ fn emit_dts_declarations(ir: &IrModule, layouts: &TypeLayouts) -> String {
             .map(|(vi, vn)| format!("readonly {vn}: {vi}"))
             .collect::<Vec<_>>()
             .join("; ");
-        out.push_str(&format!("export declare const {}: {{ {fields} }};\n", en.name));
+        out.push_str(&format!(
+            "export declare const {}: {{ {fields} }};\n",
+            en.name
+        ));
     }
     for rec in &ir.records {
         out.push_str(&format!("export interface {} {{\n", rec.name));
@@ -2335,7 +2384,10 @@ pub(crate) fn emit_playground_html(
             })
             .collect::<Vec<_>>()
             .join(",");
-        fn_meta_json.push_str(&format!("{{\"name\":\"{}\",\"params\":[{p_json}]}}", f.name));
+        fn_meta_json.push_str(&format!(
+            "{{\"name\":\"{}\",\"params\":[{p_json}]}}",
+            f.name
+        ));
     }
     fn_meta_json.push(']');
 

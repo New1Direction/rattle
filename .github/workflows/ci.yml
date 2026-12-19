@@ -50,6 +50,9 @@ jobs:
       - name: Verify flagship RFC-8439 ChaCha20, IEEE CRC-32 & Q8 Row-GEMV suite (Rust/C11/Metal/Python)
         run: ./examples/flagship-crypto-gemv/verify.sh
 
+      - name: Verify v0.7.0 zero-copy &[u8], ROM CRC-32, signed INT8, Wasm playground, harnesses & legacy audit
+        run: ./examples/wasm-playground/verify.sh
+
       - name: Run closed-loop locked-repair & native Rust/C extraction fuzz benchmark
         run: ./bench/locked-repair/run_eval.sh
 
