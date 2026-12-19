@@ -30,7 +30,9 @@ use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod core_ir;
+mod dx;
 mod extract;
+mod hints;
 mod mcp;
 mod repair;
 
@@ -55,6 +57,11 @@ pub(crate) struct Manifest {
     pub(crate) oracle_fn: Option<(String, String, String)>,
     pub(crate) oracle_tol: Option<f64>,
     pub(crate) oracle_vecs: Vec<String>,
+    pub(crate) extract_targets: Vec<String>,
+    pub(crate) word_bits: Option<u32>,
+    pub(crate) prove_word_bounds: Option<bool>,
+    pub(crate) max_input: Option<u64>,
+    pub(crate) verify_fuzz: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +110,13 @@ pub(crate) struct ToolPaths {
 fn usage() {
     eprintln!(
         "usage:
+  rattle-gate new [--template minimal|codec|loop|slice-metal] <DIR>
+  rattle-gate init [--template minimal|codec|loop|slice-metal] [DIR]
+  rattle-gate build [--target rust,c,metal] [--out-dir DIR] [PROJECT_DIR]
+  rattle-gate fmt [--check] [--no-ascii] [PROJECT_DIR_OR_FILE...]
+  rattle-gate watch [--once] [PROJECT_DIR]
+  rattle-gate explain [--list | <HOLE_CODE>]
+  rattle-gate mcp-config [--client claude|cursor|vscode|codex|all] [--write] [DIR]
   rattle-gate check [--json] [--locked] [--lock-file FILE] [--allow-axioms A,B] <PROJECT_DIR>
   rattle-gate check [--json] [--allow-axioms A,B] <SPEC.antt> <IMPL.antt|IMPL.rt> [PROOF.antt]
   rattle-gate lock [--out FILE] [--allow-axioms A,B] <PROJECT_DIR>
@@ -112,7 +126,7 @@ fn usage() {
   rattle-gate mcp
   rattle-gate doctor
 
-gates executed by `rattle-gate check`:
+gates executed by `rattle-gate check` / `rattle-gate build`:
   0. SPEC_LOCK_VERIFY       — (--locked) verifies cryptographic core-term & theorem-signature pin
   1. STATIC_TRAP_SCAN       — catches misleading contracts, pattern wildcard captures & fake comments
   2. CLEAN_ROOM_DUAL_KERNEL — fresh-cache `antt check` + `antt-core --kernel both` (judge + proved)
@@ -129,7 +143,7 @@ exit status:
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         usage();
         return if args.is_empty() {
             ExitCode::from(2)
@@ -138,14 +152,26 @@ fn main() -> ExitCode {
         };
     }
 
+    let sub_has_help = args[1..].iter().any(|a| a == "-h" || a == "--help");
     match args[0].as_str() {
-        "doctor" => cmd_doctor(),
-        "check" => cmd_check(&args[1..]),
-        "lock" => cmd_lock(&args[1..]),
-        "oracle" => cmd_oracle(&args[1..]),
-        "extract" => extract::cmd_extract(&args[1..]),
-        "repair-step" => repair::cmd_repair_step(&args[1..]),
+        "new" => dx::cmd_new(&args[1..], false),
+        "init" => dx::cmd_new(&args[1..], true),
+        "build" => dx::cmd_build(&args[1..]),
+        "fmt" => dx::cmd_fmt(&args[1..]),
+        "watch" => dx::cmd_watch(&args[1..]),
+        "explain" => hints::cmd_explain(&args[1..]),
+        "mcp-config" => dx::cmd_mcp_config(&args[1..]),
         "mcp" => mcp::cmd_mcp(&args[1..]),
+        "doctor" if !sub_has_help => cmd_doctor(),
+        "check" if !sub_has_help => cmd_check(&args[1..]),
+        "lock" if !sub_has_help => cmd_lock(&args[1..]),
+        "oracle" if !sub_has_help => cmd_oracle(&args[1..]),
+        "extract" if !sub_has_help => extract::cmd_extract(&args[1..]),
+        "repair-step" if !sub_has_help => repair::cmd_repair_step(&args[1..]),
+        "doctor" | "check" | "lock" | "oracle" | "extract" | "repair-step" => {
+            usage();
+            ExitCode::SUCCESS
+        }
         "--version" | "-V" => {
             println!("rattle-gate {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -218,6 +244,25 @@ fn resolve_antt_root(antt_bin: &Path) -> Option<PathBuf> {
                 return Some(ancestor.to_path_buf());
             }
         }
+    }
+    // Check `<prefix>/share/rattle/antt`, `$HOME/.local/share/rattle/antt`, and `/opt/rattle/antt`
+    if let Some(bin_dir) = canonical.parent()
+        && let Some(prefix_dir) = bin_dir.parent()
+    {
+        let share_antt = prefix_dir.join("share/rattle/antt");
+        if share_antt.join("lib/src").is_dir() {
+            return Some(share_antt);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let local_share = PathBuf::from(home).join(".local/share/rattle/antt");
+        if local_share.join("lib/src").is_dir() {
+            return Some(local_share);
+        }
+    }
+    let opt_antt = PathBuf::from("/opt/rattle/antt");
+    if opt_antt.join("lib/src").is_dir() {
+        return Some(opt_antt);
     }
     None
 }
@@ -301,7 +346,7 @@ pub(crate) fn make_temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn cmd_check(args: &[String]) -> ExitCode {
+pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
     let mut json_mode = false;
     let mut locked_mode = false;
     let mut lock_file_override: Option<PathBuf> = None;
@@ -484,8 +529,9 @@ pub(crate) fn prepare_sandbox(
         }
         let abs = fs::canonicalize(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if abs.is_dir() {
+            dx::ensure_local_stdlib_link(&abs, tools.antt_root.as_deref());
             copy_project_dir(&abs, proj_sandbox)?;
-            rewrite_relative_mounts(&abs, proj_sandbox)?;
+            rewrite_relative_mounts(&abs, proj_sandbox, tools.antt_root.as_deref())?;
             let mut manifest = load_manifest(&proj_sandbox.join("gate.manifest"))?;
             manifest.allow_axioms.extend_from_slice(cli_axioms);
             let is_rt_only = !proj_sandbox.join("antt-project.json").is_file();
@@ -516,8 +562,9 @@ pub(crate) fn prepare_sandbox(
     if let Some(proj_root) =
         find_enclosing_antt_project(&spec_path).or_else(|| find_enclosing_antt_project(&impl_path))
     {
+        dx::ensure_local_stdlib_link(&proj_root, tools.antt_root.as_deref());
         copy_project_dir(&proj_root, proj_sandbox)?;
-        rewrite_relative_mounts(&proj_root, proj_sandbox)?;
+        rewrite_relative_mounts(&proj_root, proj_sandbox, tools.antt_root.as_deref())?;
         let mut manifest = load_manifest(&proj_sandbox.join("gate.manifest"))?;
         manifest.allow_axioms.extend_from_slice(cli_axioms);
 
@@ -617,7 +664,19 @@ fn copy_project_dir(src: &Path, dst: &Path) -> Result<(), String> {
         // Skip build caches, git dirs, and negative red-team fixtures (`adversary/`, `bad_*`)
         if matches!(
             name_str.as_ref(),
-            ".git" | "target" | ".cache" | "bazel-bin" | "bazel-out" | "adversary"
+            ".git"
+                | ".github"
+                | ".antt-stdlib"
+                | ".antt-cache"
+                | ".cursor"
+                | ".vscode"
+                | ".mcp.json"
+                | "build"
+                | "target"
+                | ".cache"
+                | "bazel-bin"
+                | "bazel-out"
+                | "adversary"
         ) || name_str.starts_with("bad_")
         {
             continue;
@@ -641,7 +700,11 @@ fn copy_project_dir(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// Rewrites relative mount paths in `antt-project.json` to absolute paths against `orig_root`
 /// so the copied sandbox project resolves mounts identically from `/tmp`.
-fn rewrite_relative_mounts(orig_root: &Path, sandbox_root: &Path) -> Result<(), String> {
+fn rewrite_relative_mounts(
+    orig_root: &Path,
+    sandbox_root: &Path,
+    antt_root: Option<&Path>,
+) -> Result<(), String> {
     let pjson = sandbox_root.join("antt-project.json");
     if !pjson.is_file() {
         return Ok(());
@@ -716,12 +779,34 @@ fn rewrite_relative_mounts(orig_root: &Path, sandbox_root: &Path) -> Result<(), 
     for (idx, pair) in strings.chunks(2).enumerate() {
         let alias = &pair[0];
         let raw_path = &pair[1];
-        let p = Path::new(raw_path);
-        let abs = if p.is_absolute() {
-            p.to_path_buf()
+        let abs = if let Some(ar) = antt_root
+            && (raw_path.starts_with(".antt-stdlib/") || raw_path.starts_with("@antt/"))
+        {
+            let tail = raw_path
+                .trim_start_matches(".antt-stdlib/")
+                .trim_start_matches("@antt/");
+            ar.join(tail)
         } else {
-            let joined = orig_root.join(p);
-            fs::canonicalize(&joined).unwrap_or(joined)
+            let p = Path::new(raw_path);
+            let candidate = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                let joined = orig_root.join(p);
+                fs::canonicalize(&joined).unwrap_or(joined)
+            };
+            if !candidate.exists()
+                && let Some(ar) = antt_root
+            {
+                if alias == "std" {
+                    ar.join("lib")
+                } else if alias == "native" {
+                    ar.join("lib/native")
+                } else {
+                    candidate
+                }
+            } else {
+                candidate
+            }
         };
         if idx > 0 {
             rewritten.push_str(",\n");
@@ -737,7 +822,7 @@ fn rewrite_relative_mounts(orig_root: &Path, sandbox_root: &Path) -> Result<(), 
     fs::write(&pjson, updated).map_err(|e| e.to_string())
 }
 
-fn load_manifest(path: &Path) -> Result<Manifest, String> {
+pub(crate) fn load_manifest(path: &Path) -> Result<Manifest, String> {
     if !path.is_file() {
         return Ok(Manifest::default());
     }
@@ -817,6 +902,35 @@ fn load_manifest(path: &Path) -> Result<Manifest, String> {
                 for seg in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                     m.oracle_vecs.push(seg.to_string());
                 }
+            }
+            "extract_targets" | "extract_target" => {
+                for t in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    m.extract_targets.push(t.to_ascii_lowercase());
+                }
+            }
+            "word_bits" => {
+                let wb: u32 = val.parse().map_err(|_| {
+                    format!("gate.manifest:{}: invalid `word_bits` `{val}`", lineno + 1)
+                })?;
+                m.word_bits = Some(wb);
+            }
+            "prove_word_bounds" => {
+                m.prove_word_bounds = Some(matches!(val, "true" | "1" | "yes"));
+            }
+            "max_input" => {
+                let mi: u64 = val.parse().map_err(|_| {
+                    format!("gate.manifest:{}: invalid `max_input` `{val}`", lineno + 1)
+                })?;
+                m.max_input = Some(mi);
+            }
+            "verify_fuzz" => {
+                let vf: usize = val.parse().map_err(|_| {
+                    format!(
+                        "gate.manifest:{}: invalid `verify_fuzz` `{val}`",
+                        lineno + 1
+                    )
+                })?;
+                m.verify_fuzz = Some(vf);
             }
             other => {
                 return Err(format!(
@@ -2361,6 +2475,12 @@ fn print_human_report(target: &str, elapsed: f64, gate_notes: &[String], finding
             for line in f.detail.lines() {
                 println!("         {line}");
             }
+            for h in hints::diagnose_hints(f.code, &f.detail) {
+                println!("         hint: {h}");
+            }
+            if hints::has_explain_guide(f.code) {
+                println!("         help: rattle-gate explain {}", f.code);
+            }
         }
     }
 }
@@ -2765,7 +2885,7 @@ pub(crate) fn parse_lock_file(path: &Path) -> Result<SpecLock, String> {
     Ok(lock)
 }
 
-fn cmd_lock(args: &[String]) -> ExitCode {
+pub(crate) fn cmd_lock(args: &[String]) -> ExitCode {
     let mut out_override: Option<PathBuf> = None;
     let mut cli_axioms: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();

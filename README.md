@@ -1,132 +1,146 @@
-# Rattle (Hardened macOS / Apple Silicon Fork + `rattle-gate`)
+# Rattle & AnTT — Developer-Friendly Verified Systems & GPU Edition (`rattle-gate` `v0.5.0`)
 
-> [!TIP]
-> **What's new in this fork (`New1Direction/rattle` `v0.4.0`):**
-> - **One-command native setup (`./install.sh` + [`docker/`](docker/README.md)):** Full Apple Silicon / macOS & Linux support for **AnTT** (`antt` + `antt-core --kernel proved`, Mach-O `LC_UUID` 30–50× declaration cache, and lock-free `--process-memory` OOM guard) plus containerized `linux/amd64` `.rt` support.
-> - **[`rattle-gate`](tools/rattle-gate/src/main.rs) (`v0.4.0`: `check`, `lock` / `--locked`, `oracle`, `extract --prove-word-bounds`, `repair-step`, `mcp`):** Clean-room dual-kernel verifier (`judge` + Aeneas/Lean `proved`), 6-gate specification adversary (`100%` `50/50` catch rate on [`bench/spec-hacking/`](bench/spec-hacking/README.md)), elaborated `.core.antt` (`antt print`) extraction lowering algebraic `data` enums, direct primitive `ℕ` recursion & `fold_range` loops, hardware bitwise/shifts (`&`, `|`, `^`, `<<`, `>>` with `SHIFT_WIDTH_UNPROVED` & `native.Bits.bit_laws` proofs), and zero-copy `List ℕ` slice buffers (`&[Word]`, `const rg_word_t*`, and standalone `kernel void` Apple Metal compute shaders with `SLICE_OOB_UNPROVED` zero-OOB proofs & live Apple M4 GPU `MTLBuffer` fuzzing), zero-dependency JSON-RPC 2.0 MCP server (`rattle-gate mcp`, **`12/12` (`100%`) verified extraction vs `8/12` (`66.7%`) raw `antt check`** across 24 live unassisted LLM blank-slate trajectories in [`bench/live-llm-mcp/`](bench/live-llm-mcp/README.md)), and reusable GitHub Action (`uses: New1Direction/rattle@v0.4.0` via [`action.yml`](action.yml)).
-> - **[Proven Gallery (`gallery/`)](gallery/README.md), [Zero-OOB Slice & Bitwise Kernels (`examples/verified-slice-kernels/`)](examples/verified-slice-kernels/README.md), [Bounded-Loop Extraction (`examples/bounded-loop-fold/`)](examples/bounded-loop-fold/README.md) & [Apple M4 Metal DeepSeek-V2 Showcase (`examples/m4-metal-dsv2-decode/`)](examples/m4-metal-dsv2-decode/README.md):** 10 spec-locked verified systems primitives, zero-OOB `List ℕ` slice & bitwise/shift Metal compute kernels, imperative loop extraction, and a 12-theorem zero-axiom DeepSeek-V2-Lite Q4/MLA/MoE Metal decode suite with **86/86 proved 64-bit word-bound obligations** (`15.7B` Q4 perplexity `15.284960` batched vs `15.284959` step-1 decode on Apple M4).
-> - **[Technical Report (`docs/SPEC_HACKING_AND_EXTRACTION.md`)](docs/SPEC_HACKING_AND_EXTRACTION.md), [Upstream Advisories (`docs/UPSTREAM_ADVISORIES.md`)](docs/UPSTREAM_ADVISORIES.md) & [Holes Log (`HOLES.md`)](HOLES.md):** Deep-dive architecture report, 24-trajectory live LLM evaluation, 5 self-contained upstream AnTT/Rattle advisories, and 11 runnable PoCs (`./holes/run_pocs.sh`) covering `HOLE-001`..`HOLE-014`.
->
-> ```sh
-> ./install.sh
-> rattle-gate check --locked gallery/01-varint
-> rattle-gate extract --target metal --word-bits 64 --prove-word-bounds --max-input 65535 --verify-fuzz 80 examples/m4-metal-dsv2-decode
-> ./examples/verified-slice-kernels/verify.sh
-> ./examples/bounded-loop-fold/verify.sh
-> ./gallery/verify_all.sh
-> ./holes/run_pocs.sh
-> ./bench/spec-hacking/run_eval.sh
-> ./bench/locked-repair/run_eval.sh
-> ./bench/blank-slate/run_eval.sh
-> ./bench/live-llm-mcp/verify_harness.sh
-> ```
+Write small, readable functional specifications and implementations in **AnTT**, verify them through **two independent proof kernels + a 6-gate specification adversary** (so neither humans nor AI agents can accidentally or adversarially weaken a spec), and extract **zero-overflow, zero-OOB Safe Rust, C11/C++17, and Apple Metal GPU compute shaders** in one command.
 
-Upstream notice: Research preview. Not maintained and not accepting contributions.
+- **Works natively on macOS (Apple Silicon & Intel) and Linux (`x86_64`)** — prebuilt binaries install in ~3 seconds; no Bazel monorepo or 64 GB RAM required.
+- **Built for both humans and AI coding agents** — write plain ASCII (`->`, `<=`, `\nat`, `_+_`) with `rattle-gate fmt`, get live sub-second `?hole` `⊢` goals & beginner hints with `rattle-gate watch`, and connect Claude Code, Cursor, VS Code, or Codex in one command via `rattle-gate mcp`.
 
-> [!WARNING]
-> Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
+---
 
-Rattle is a Rust-like, dependently-typed language with the following goals:
+## 1. Install in 10 Seconds
 
-- **Correctness**: Rattle enables end-to-end verification of general-purpose programs, all the way down to their executable's bytes running on the target processor. It includes memory safety by default but scales up to functional correctness proofs of large systems, and it clearly states its assumptions on its environment.
-- **Fast compilation**: Rattle aims for 10x faster debug builds than Rust and fast incremental builds, with less than 100ms from an edit to a binary in incremental mode.
-- **Fast binaries**: Rattle is as expressive as Rust and is suitable for low-level systems programming, from OS kernels and drivers to language runtimes to distributed systems. It has a fully verified, self-hosted O3 backend that is competitive with LLVM O3.
+```sh
+curl -fsSL https://raw.githubusercontent.com/New1Direction/rattle/main/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+```
 
-We built Rattle to enable the development of high-performance, general-purpose programs with strong correctness guarantees and a relatively small trusted codebase. Our design of Rattle is intended to scale to large codebases and with increasing model intelligence, where smarter models can assist with mechanizing the proofs for increasingly complex implementations. We believe formal verification of programs is a critical technology for enabling the correct and secure development of software when LLMs write most code.
+*(Installs `antt`, `antt-core` with the Lean/Aeneas `proved` kernel, `rattle-gate`, `rattle-docker` for `.rt` x86 Linux builds, Agent Skills, and the VS Code / Cursor `.antt` syntax + snippet extension. Pass `--from-source` to compile locally with `cargo`.)*
 
-This repository contains several major artifacts:
+---
+
+## 2. 60-Second Quickstart: Zero to Verified Rust & C11
+
+Scaffold a standalone project anywhere on your machine and build it:
+
+```sh
+rattle-gate new my-fast-clamp --template minimal
+cd my-fast-clamp
+rattle-gate build
+```
+
+What `rattle-gate new` generates (`src/Spec.antt`, `src/Impl.antt`, `src/Proof.antt`):
+
+```antt
+-- src/Spec.antt (cryptographically pinned in gate.lock)
+from Prim.Native.Nat use ℕ, ◌≤◌
+
+abbrev pub InBand : ℕ → ℕ → ℕ → Type 0
+InBand lo hi y = (lo ≤ y) × (y ≤ hi)
+
+-- src/Impl.antt (extracted to branchless 32-bit Rust & C11)
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use leb, ltb
+from std.Bool use cond
+
+unfoldable pub clamp_band : ℕ → ℕ → ℕ → ℕ
+clamp_band x lo hi = cond (ltb x lo) lo (cond (leb x hi) x hi)
+
+unfoldable pub safe_midpoint : ℕ → ℕ → ℕ
+safe_midpoint lo hi = lo + (hi - lo) / 2
+
+-- src/Proof.antt (checked by both AnTT kernels + 6 adversary gates)
+pub safe_midpoint_spec : (lo hi : ℕ) → lo ≤ hi
+  → InBand lo hi (safe_midpoint lo hi) × (safe_midpoint 10 20 ≡ 15) × (safe_midpoint 1 2 ≡ 1)
+unfolding safe_midpoint
+safe_midpoint_spec lo hi h = ((omega, omega), refl, refl)
+```
+
+> **Hate typing Unicode?** Write plain ASCII (`\nat`, `->`, `<=`, `===`, `\times`, `_+_`) and run **`rattle-gate fmt`** — it converts ASCII shorthands to canonical AnTT Unicode automatically! See the [**5-Minute Quickstart**](docs/QUICKSTART.md) and [**Rust & Lean 4 → AnTT Cheat Sheet**](docs/CHEATSHEET.md).
+
+What **`rattle-gate build`** does in ~2.5 seconds:
+1. Runs all **6 dual-kernel & adversary gates** (`SPEC_LOCK_VERIFY`, `STATIC_TRAP_SCAN`, `CLEAN_ROOM_DUAL_KERNEL`, `PREMISE_VACUITY_BOT`, `TRIVIAL_IMPL_ADVERSARY`, `LIVENESS_WITNESS`).
+2. Synthesizes and dual-kernel proves **32-bit word-overflow, shift-width, and zero-OOB slice theorems** (`--prove-word-bounds` up to `max_input = 3,000,000,000` — catching `(lo + hi) / 2` overflow bugs automatically!).
+3. Emits freestanding `#![forbid(unsafe_code)]` Rust (`build/my_fast_clamp.rs`) and C11 (`build/my_fast_clamp.h`) and differentially fuzz-tests them against `antt nf`.
+
+---
+
+## 3. Connect Your AI Coding Agent & Editor in 1 Command
+
+`rattle-gate` includes a zero-dependency JSON-RPC 2.0 MCP server (`rattle-gate mcp`) that gives AI coding agents structured `?hole` goals, stdlib lemma search, and adversary counterexamples while **cryptographically blocking specification tampering and silent machine-word/slice UB**:
+
+```sh
+# Write .mcp.json (Claude Code), .cursor/mcp.json (Cursor), and .vscode/mcp.json (VS Code):
+rattle-gate mcp-config --client all --write
+
+# Or print the TOML snippet for OpenAI Codex CLI (~/.codex/config.toml):
+rattle-gate mcp-config --client codex
+```
+
+In our [**24-Trajectory Live Unassisted LLM Blank-Slate Study (`bench/live-llm-mcp/`)**](bench/live-llm-mcp/README.md) (`12` tasks × `2` conditions, starting from `0`-byte `Impl.antt` + `Proof.antt`):
+- **Raw `antt check` (`Unlocked`):** `12/12` (`100%`) exited `antt check == 0`, yet **`4/12` (`33.3%`) silently shipped broken code** (two out-of-bounds C/Metal slice over-reads masked by `get_or`'s mathematical `0` default, one 32-bit modular multiplication overflow, and one theorem-signature drift).
+- **`rattle-gate mcp` (`Locked MCP`):** **`12/12` (`100%`)** passed all 6 adversary gates, proved 32-bit word/shift/zero-OOB safety, and passed 30-vector C11 differential fuzzing (`0%` silent failure rate).
+
+---
+
+## 4. `rattle-gate` CLI & Starter Templates
+
+| Command | What It Does |
+|---|---|
+| `rattle-gate new <dir> [-t <tpl>]` | Scaffold a pre-locked project (`minimal`, `codec`, `loop`, or `slice-metal`) with `.mcp.json` & GitHub Actions CI |
+| `rattle-gate build [dir]` | Run 6-gate check + prove word/shift/slice bounds + extract & fuzz Rust, C11, and/or Apple Metal into `build/` |
+| `rattle-gate fmt [dir]` | Convert ASCII shorthands (`->`, `<=`, `\nat`, `\equiv`, `_+_`) to AnTT Unicode and format layout via `antt fmt` |
+| `rattle-gate watch [dir]` | Sub-second live loop showing `?hole` `⊢` goals, beginner fix hints, and adversary results on every file save |
+| `rattle-gate explain [CODE]` | Explain any `[HOLE: ...]` code (`--list` for all) with a concrete before/after worked fix |
+| `rattle-gate check --locked <dir>` | Run clean-room dual-kernel (`judge` + `proved`) + 6 specification-adversary gates against `gate.lock` |
+| `rattle-gate extract --target rust\|c\|metal` | Extract elaborated `.core.antt` functions, enums, records, loops, bitwise ops & `List ℕ` slices (`kernel void` in Metal) |
+| `rattle-gate lock <dir>` | Mint an OS-independent cryptographic `gate.lock` pinning `Spec.antt` core terms & proved-kernel theorem types |
+| `rattle-gate mcp` / `mcp-config` | Start the JSON-RPC 2.0 stdio MCP server or write `.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json` |
+
+### Reusable GitHub Action
+
+```yaml
+- uses: New1Direction/rattle@v0.5.0
+  with:
+    target: .
+    locked: "true"
+    extract-target: c
+    word-bits: "32"
+    prove-word-bounds: "true"
+```
+
+---
+
+## 5. Examples, Verified Gallery & Deep-Dive Reports
+
+| Resource | Highlights |
+|---|---|
+| [**5-Minute Quickstart**](docs/QUICKSTART.md) & [**Cheat Sheet**](docs/CHEATSHEET.md) | Step-by-step tutorial + Rust/Lean 4 → AnTT Rosetta Stone |
+| [**Zero-OOB Slice & Bitwise Metal Kernels (`examples/verified-slice-kernels/`)**](examples/verified-slice-kernels/README.md) | Algebraic `data` enums, hardware `&`/`\|`/`^`/`<<`/`>>` proved via `bit_laws`, primitive `ℕ` recursion loops, and zero-OOB `List ℕ` slices compiling to standalone `kernel void` Apple Metal compute shaders |
+| [**Bounded-Loop Extraction (`examples/bounded-loop-fold/`)**](examples/bounded-loop-fold/README.md) | `fold_range` imperative loop lowering across Safe Rust, C11, and Apple Metal |
+| [**15.7B DeepSeek-V2-Lite Q4 on Apple M4 Metal (`examples/m4-metal-dsv2-decode/`)**](examples/m4-metal-dsv2-decode/README.md) | 12 zero-axiom theorems + **86/86 proved 64-bit word-bound obligations** across 17 Q4/FlashMLA/MoE functions running live on Apple M4 (`15.284960` batched vs `15.284959` step-1 decode perplexity) |
+| [**10-Item Proven Systems Gallery (`gallery/`)**](gallery/README.md) | Spec-locked `varint`, `base64`, `ring-buffer`, `json-number`, `utf8-scalar`, `safe-midpoint-bsearch`, `constant-time-eq`, `token-bucket`, `interval-merge`, `tiled-gpu-index` |
+| [**Technical Report (`docs/SPEC_HACKING_AND_EXTRACTION.md`)**](docs/SPEC_HACKING_AND_EXTRACTION.md) | Architecture, 50-case spec-hacking benchmark (`0%` → `100%` detection), `.core.antt` extraction, and 24-run live LLM study |
+| [**Holes Log (`HOLES.md`)**](HOLES.md) & [**Upstream Advisories**](docs/UPSTREAM_ADVISORIES.md) | 11 runnable PoCs (`./holes/run_pocs.sh`) covering `HOLE-001`..`HOLE-014` and 5 self-contained upstream advisories |
+
+---
+
+## 6. Upstream Rattle, AnTT & x86 Model Monorepo Overview
+
+This fork builds upon Anthropic's research-preview Rattle monorepo, adding native macOS / Apple Silicon support (`LC_UUID` 30–50× declaration cache + lock-free `--process-memory` guard), prebuilt binary distribution, [`rattle-gate`](tools/rattle-gate/src/main.rs), and multi-target `.core.antt` extraction while preserving the full upstream codebase:
 
 | Folder | Contents |
 |---|---|
-| [`rattle/`](rattle/README.md) | The Rattle language: its compiler, program logic, standard library and examples |
-| [`antt/`](antt/README.md) | AnTT, the dependent type theory and proof assistant in which contracts and proofs are written |
-| [`x86-model/`](x86-model/README.md) | A formal model of x86 processors and Linux processes, in both Lean and AnTT |
+| [`antt/`](antt/README.md) | **AnTT**: Cartesian cubical type theory & proof assistant (includes [>230,000 Mathlib theorems](antt/mathlib/README.md) and both the fast `judge` and Lean/Aeneas `proved` kernel) |
+| [`rattle/`](rattle/README.md) | **Rattle**: Rust-like language with MIR separation-logic contracts and verified self-hosted `-O3` x86-64 Linux backend ([exprc](rattle/examples/exprc/README.md), [verified AVX-512 zlib](rattle/examples/zlib/README.md), [verified ray tracer](rattle/examples/ray_tracer/README.md); build `.rt` crates on macOS/Linux via [`rattle-docker`](docker/README.md)) |
+| [`x86-model/`](x86-model/README.md) | Formal executable x86-64 processor & Linux user-space model in Lean and AnTT ([boots Linux, GCC, Python, Doom, and Lean](x86-model/x86-examples/README.md)) |
+| [`tools/rattle-gate/`](tools/rattle-gate/Cargo.toml) | Zero-dependency `#![forbid(unsafe_code)]` CLI, 6-gate adversary, `.core.antt` Rust/C11/Metal extractor, and JSON-RPC 2.0 MCP server |
 
-## Overview
+### Security Considerations
 
-Rattle functions are annotated with `requires` and `ensures` contracts, which are expressed in AnTT. For example, this accessor of [a `Vec`](rattle/tests/programs/vec/vec/src/lib.rt) has no bounds check, since each caller proves that the index is in bounds.
-
-```rattle
-#[total]
-pub fn at(&self, index: usize) -> &T
-    requires { index < length self.now }
-    ensures { specs.IsAt self.now index result.now }
-{
-    unsafe { &*self.buffer.as_ptr().add(index) }
-}
-```
-
-Rattle has fully defined formal semantics on its MIR, the compiler's intermediate representation, and a function's contracts are lifted into proof obligations over its MIR. The compiler then lowers MIR into an x86 Linux executable via its verified backends, and each backend has to prove that it preserves the original program's semantics. Because the surface language does not currently have defined semantics, the frontend's compilation of Rattle source to MIR is trusted. 
-
-The compiler itself is [bootstrapped directly from AnTT](rattle/README.md#bootstrapping). See [the threat model](rattle/docs/THREAT_MODEL.md) for more details.
-
-## Demos
-
-### Rattle
-
-- [A verified compiler](rattle/examples/exprc/README.md) from a small expression language to x86 executables. Its specification is just an interpreter, and its theorem is one line: when Linux loads and runs the bytes it emits, they print what the interpreter returns.
-- [A verified zlib](rattle/examples/zlib/README.md) that decompresses whole files about 1.5x as fast as libdeflate, the fastest unverified library in our preliminary benchmark. Three implementations meet the same 500-line specification, and even the inline AVX-512 assembly is proved.
-- [A verified ray tracer](rattle/examples/ray_tracer/README.md), proved from the physics over real numbers down to floating point, SIMD and threads. Its specification is proven to converge to the rendering equation, and the implementation is competitive with industry ray tracers on millions of shapes (preliminary).
-
-### AnTT
-
-- [Nearly all of Lean's Mathlib](antt/mathlib/README.md), as an AnTT library: over 230,000 theorems, translated and checked.
-- [An existing Lean proof of the Generalized Riemann Hypothesis](antt/mathlib/README.md), based on Levent Alpöge's proof with Claude, and translated into 1.4 GB of AnTT proof terms and checked. The same checker that verifies your Rattle programs scales to research mathematics. Note that this proof has not been peer-reviewed yet.
-
-### The formal x86 processor model
-
-- [Linux boots on the model](x86-model/x86-examples/README.md), from reset to a shell on four processors. It can also boot a second Linux inside a virtual machine. The model is executable (in Lean) and complete enough to run a real kernel.
-- [Full user-space applications](x86-model/x86-examples/README.md), such as GCC, Python, Java with its JIT, nginx and Doom run. Even Lean runs on the model, where it checks a proof about the model while running on the model.
-- [A verified compiler for a small expression language in Lean](x86-model/x86-demo/README.md), the counterpart of the Rattle one, shows how to prove programs against the model.
-
-## Getting Started
-
-- To write Rattle programs, [build the compiler](rattle/README.md#building-from-source) and read [the guide](rattle/docs/GUIDE.md).
-- To learn AnTT, read [the primer](antt/docs/primer.md).
-- To work with an AI model, give it [the two skills](skills). They follow the Agent Skills format, so you can copy them into your tool's folder of skills.
-- To run binaries on the x86 processor model, follow [its build instructions](x86-model/README.md#building) and look at [the demo applications](x86-model/x86-examples/README.md).
-
-## Security considerations
-
-[The threat model](rattle/docs/THREAT_MODEL.md) enumerates the trusted base, and lists known holes. [AnTT's README](antt/README.md#trusted-base) describes the proof checker's trusted base.
-
-- AnTT and Rattle both have known holes, and there may be more. Please do not use either for production use cases.
-- Bootstrapping the Rattle toolchain depends on AnTT, which is currently unverified, which then uses the Rust toolchain. Theorems about Rattle's compiler do not strictly carry over to the `rattle` executable since it statically links AnTT and musl.
-- Our proofs end at a model of x86 and Linux, whose match with the real ones is tested, not proved. It makes assumptions about its environment, and nothing checks them at run time. For example, it assumes the processor and kernel have no bugs, no debugger is attached, and nobody (including the program itself) writes to its memory through `/proc`. See [the threat model summary](rattle/docs/THREAT_MODEL.md#the-machine) and the full lists of assumptions for [Linux](x86-model/x86-user/docs/CLAIM.md) and [the processor](x86-model/x86/docs/CLAIM.md).
-- A check does not defend against hostile build files or forged caches. Do not share AnTT's or Bazel's cache with people or jobs that you do not trust.
-- Rattle makes no guarantees for a program that's built without proofs.
-- The scripts under `tools` and `tests` folders are for trusted input only.
-
-## Open questions
-
-- **Effects**: Contracts can say which system calls a function makes and whether it may panic or fail to terminate, but each statement has its own mechanism. Can we unify these with an effect system in the surface language?
-- **Contract legibility**: How can we make contracts legible to human readers that aren't familiar with AnTT? And how can we design the "pit of success" for adopting formal methods?
-- **Proving abort-freedom with stack and heap overflows**: Rattle's semantics model stack and heap overflows but currently don't provide a mechanism to rule them out. How should resource bounds look in contracts and get passed to the optimizing backend?
-- **Proving liveness and constant time**: We can prove termination but can't show liveness or security properties around timing or side channels.
-- **Proving FFI**: Calls to C take their declared contract as an axiom, and no theorem covers the resulting executable. Is there a way we can easily compose theorems across languages?
-- **Rattle for kernel development**: Rattle is ideal for high assurance kernel development but needs a freestanding target, model of the hardware, and assembly stubs that don't conform to the calling convention.
-- **More targets**: How should library crates be proven across multiple target architectures and operating systems? We currently only support x86-64 Linux with no glibc.
-- **Scaling verification**: Rattle currently verifies a single userspace Linux process. How can it scale up to theorems for large distributed systems?
-- **Incremental adoption**: How can we make it easy to incrementally adopt Rattle within an existing Rust crate graph as well as from other language ecosystems, like JavaScript, the JVM, and .NET?
-- **Toolchain and package management**: Rattle currently assumes a monorepo-like setup driven by Bazel and doesn't provide any package registry.
-
-## Acknowledgments
-
-Rattle builds on decades of work from the programming languages community. We owe the most to:
-
-- **Rust**: Rattle's syntax, type system, MIR, and standard library all follow Rust's, and our borrow checker follows Polonius. Our design for pinning comes from withoutboats's articles, especially Pinned Places (withoutboats, 2024).
-- **RustBelt and its successors**: Our program logic builds on Iris (Jung et al., JFP 2018), RustBelt (Jung et al., POPL 2018), RustBelt Meets Relaxed Memory (Dang et al., POPL 2020), RustHornBelt (Matsushita et al., PLDI 2022), RefinedRust (Gäher et al., PLDI 2024) and its follow-up (Gäher et al., OOPSLA 2026), and Nola (Matsushita et al., PLDI 2025).
-- **Semantics**: MIR's semantics draw on MiniRust, Miri (Jung et al., POPL 2026), Interaction Trees (Xia et al., POPL 2020), Choice Trees (Chappe et al., POPL 2023), and VIP (Lepigre et al., POPL 2022).
-- **Termination and deadlock freedom**: We follow Deadlock-Free Channels and Locks (Leino et al., ESOP 2010), Modular Termination Verification (Jacobs et al., ECOOP 2015), and Ghost Signals (Reinhard et al., CAV 2021).
-- **Verified compilation**: Our backend's proofs follow the papers on CompCert (Leroy, CACM 2009) and Concurrent CompCert (Cuellar et al., Princeton TR 2020), along with Sequential Reasoning for Optimizing Compilers under Weak Memory Concurrency (Cho et al., PLDI 2022).
-- **Compilers and runtimes**: We take our approach to generics from Swift, many optimizations from LLVM, our compiler's data-oriented design from Zig, and our allocator's design from Mimalloc (Leijen et al., APLAS 2019).
-- **Type theory**: AnTT implements Cartesian cubical type theory (Angiuli et al., MSCS 2021) with higher inductive types (Cavallo et al., POPL 2019). It draws on cooltt, redtt, Agda, and András Kovács's cctt and smalltt, and its libraries follow Lean and Mathlib.
-- **Processor and memory modeling**: We implement a standard non-deterministic operational semantics that describe x86 processors. The instruction semantics are based on the Intel and AMD manuals, as well as on synthesis of observed experimental data, similar to Stratified Synthesis (Heule et al., PLDI 2016). We implement an x86-TSO memory model (Sewell et al., CACM 2010).
-
-See [Rattle's related work](rattle/RELATED_WORK.md), [AnTT's sources](antt/docs/sources.md), and [the notices](NOTICE) for the full lists.
+See [Rattle's threat model](rattle/docs/THREAT_MODEL.md), [AnTT's trusted base](antt/README.md#trusted-base), and [`HOLES.md`](HOLES.md):
+- Upstream Rattle and AnTT are un-audited research software with known holes; evaluate [`HOLES.md`](HOLES.md) and pin untrusted agent workflows with `rattle-gate lock` / `rattle-gate check --locked` + `--prove-word-bounds`.
+- Do not share AnTT's `.antt-cache` or Bazel's cache across untrusted jobs (`rattle-gate check` always verifies in an isolated clean-room cache).
 
 ## License
 
-Copyright 2026 Anthropic PBC
-
-The code is under the [Apache License 2.0](LICENSE), except where a folder's `NOTICE` or license file says otherwise. [`NOTICE`](NOTICE) lists the notices for the work of others.
+Upstream Rattle, AnTT, and x86-model copyright 2026 Anthropic PBC; fork enhancements and `rattle-gate` copyright 2026 New1Direction. Licensed under the [Apache License 2.0](LICENSE) (see [`NOTICE`](NOTICE) for third-party notices).

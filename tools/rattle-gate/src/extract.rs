@@ -381,6 +381,12 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
                 let _ = fs::remove_dir_all(&sandbox);
                 eprintln!("FAIL  {target_label} [WORD-BOUNDS]");
                 eprintln!("  [HOLE: {hole_code}] {e}");
+                for h in crate::hints::diagnose_hints(hole_code, &e) {
+                    eprintln!("  hint: {h}");
+                }
+                if crate::hints::has_explain_guide(hole_code) {
+                    eprintln!("  help: rattle-gate explain {hole_code}");
+                }
                 return ExitCode::from(1);
             }
         }

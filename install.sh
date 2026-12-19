@@ -15,8 +15,9 @@ set -euo pipefail
 PREFIX="${RATTLE_PREFIX:-$HOME/.local}"
 SKILLS_DIR="${RATTLE_SKILLS_DIR:-$HOME/.agents/skills}"
 INSTALL_SKILLS=1
+INSTALL_EDITOR=1
 FROM_SOURCE=0
-RELEASE_TAG="${RATTLE_RELEASE_TAG:-v0.4.0}"
+RELEASE_TAG="${RATTLE_RELEASE_TAG:-v0.5.0}"
 CLONE_DIR="${RATTLE_HOME:-$HOME/.local/share/rattle}"
 REPO_SLUG="${RATTLE_REPO_SLUG:-New1Direction/rattle}"
 REPO_URL="${RATTLE_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
@@ -31,21 +32,25 @@ while [[ $# -gt 0 ]]; do
       INSTALL_SKILLS=0
       shift
       ;;
+    --no-editor)
+      INSTALL_EDITOR=0
+      shift
+      ;;
     --from-source)
       FROM_SOURCE=1
       shift
       ;;
     -h|--help)
       cat <<'EOF'
-usage: ./install.sh [--from-source] [--prefix DIR] [--no-skills]
+usage: ./install.sh [--from-source] [--prefix DIR] [--no-skills] [--no-editor]
 
 Installs:
   - antt          (native macOS arm64/x86_64 & Linux proof assistant with declaration cache & memory guard)
   - antt-core     (dual-kernel verifier including the Aeneas/Lean-proved kernel --kernel proved)
-  - rattle-gate   (5-gate clean-room verifier & specification adversary)
+  - rattle-gate   (new/build/fmt/watch/explain/check/extract/mcp 6-gate verifier & code extractor)
   - rattle        (native Stage-5 O3 compiler + stdlib .rti on x86_64 Linux)
   - rattle-docker (ghcr.io/new1direction/rattle:latest wrapper for compiling .rt on macOS/Linux)
-  - Agent skills  (~/.agents/skills/{antt,rattle})
+  - Agent skills  (~/.agents/skills/{antt,rattle,rattle-gate}) & VS Code / Cursor .antt extension
 EOF
       exit 0
       ;;
@@ -92,7 +97,7 @@ INSTALLED_PREBUILT=0
 
 if [[ "$FROM_SOURCE" -eq 0 && -n "$TARGET_TRIPLE" ]]; then
   TMP_DL="$(mktemp -d)"
-  for TRY_TAG in "$RELEASE_TAG" "v0.3.0" "v0.2.0" "v0.1.0"; do
+  for TRY_TAG in "$RELEASE_TAG" "v0.4.0" "v0.3.0" "v0.2.0" "v0.1.0"; do
     ASSET="rattle-${TRY_TAG}-${TARGET_TRIPLE}.tar.gz"
     URL="https://github.com/${REPO_SLUG}/releases/download/${TRY_TAG}/${ASSET}"
     if curl -fsSL "$URL" -o "$TMP_DL/$ASSET" 2>/dev/null; then
@@ -160,16 +165,32 @@ fi
 
 chmod +x "$ROOT_DIR/docker/rattle-container"
 ln -sfn "$ROOT_DIR/docker/rattle-container" "$PREFIX/bin/rattle-docker"
+mkdir -p "$PREFIX/share/rattle"
+ln -sfn "$ROOT_DIR/antt" "$PREFIX/share/rattle/antt"
 
 if [[ "$INSTALL_SKILLS" -eq 1 && -d "$ROOT_DIR/skills" ]]; then
   mkdir -p "$SKILLS_DIR"
   ln -sfn "$ROOT_DIR/skills/antt" "$SKILLS_DIR/antt"
   ln -sfn "$ROOT_DIR/skills/rattle" "$SKILLS_DIR/rattle"
-  echo "==> Installed Agent Skills into $SKILLS_DIR/{antt,rattle}"
+  if [[ -d "$ROOT_DIR/skills/rattle-gate" ]]; then
+    ln -sfn "$ROOT_DIR/skills/rattle-gate" "$SKILLS_DIR/rattle-gate"
+  fi
+  echo "==> Installed Agent Skills into $SKILLS_DIR/{antt,rattle,rattle-gate}"
+fi
+
+if [[ "$INSTALL_EDITOR" -eq 1 && -d "$ROOT_DIR/editors/vscode-antt" ]]; then
+  for EXT_DIR in "$HOME/.vscode/extensions" "$HOME/.cursor/extensions"; do
+    if [[ -d "$EXT_DIR" ]]; then
+      ln -sfn "$ROOT_DIR/editors/vscode-antt" "$EXT_DIR/new1direction.rattle-antt"
+      echo "==> Linked VS Code / Cursor .antt syntax & snippet extension into $EXT_DIR"
+    fi
+  done
 fi
 
 echo ""
-ANTT_ROOT="$ROOT_DIR/antt" "$PREFIX/bin/rattle-gate" doctor
+"$PREFIX/bin/rattle-gate" doctor
 echo ""
-echo "==> Done! Try running the 5-gate verifier & spec adversary:"
-echo "    rattle-gate check $ROOT_DIR/gallery/01-varint"
+echo "==> Ready! Create & build your first verified project in 3 commands:"
+echo "    rattle-gate new my-first-kernel"
+echo "    cd my-first-kernel && rattle-gate build"
+echo "    rattle-gate watch"

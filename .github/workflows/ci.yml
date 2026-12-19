@@ -55,3 +55,6 @@ jobs:
 
       - name: Verify 24-trajectory Live Unassisted LLM MCP evaluation results
         run: ./bench/live-llm-mcp/verify_harness.sh
+
+      - name: Run standalone Developer Experience (DX) smoke suite (new/build/fmt/watch/explain/mcp-config)
+        run: ./tests/dx_smoke.sh

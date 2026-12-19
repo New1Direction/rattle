@@ -1,0 +1,48 @@
+{
+  "name": "rattle-antt",
+  "displayName": "Rattle & AnTT Proof Assistant",
+  "description": "Syntax highlighting, Unicode input snippets, and language configuration for AnTT (.antt) and Rattle (.rt).",
+  "version": "0.5.0",
+  "publisher": "new1direction",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "antt",
+        "aliases": [
+          "AnTT",
+          "antt"
+        ],
+        "extensions": [
+          ".antt"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "antt",
+        "scopeName": "source.antt",
+        "path": "./syntaxes/antt.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "antt",
+        "path": "./snippets/antt.json"
+      }
+    ],
+    "configurationDefaults": {
+      "files.associations": {
+        "*.rt": "rust"
+      }
+    }
+  }
+}

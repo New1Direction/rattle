@@ -350,13 +350,19 @@ fn print_repair_json(
     let cex_json = findings
         .iter()
         .map(|f| {
+            let extra_hints = crate::hints::diagnose_hints(f.code, &f.detail)
+                .into_iter()
+                .map(|h| format!("\"{}\"", json_escape(&h)))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
-                "{{\"gate\":\"{}\",\"code\":\"{}\",\"location\":\"{}\",\"detail\":\"{}\",\"repair_action\":\"{}\"}}",
+                "{{\"gate\":\"{}\",\"code\":\"{}\",\"location\":\"{}\",\"detail\":\"{}\",\"repair_action\":\"{}\",\"hints\":[{}]}}",
                 json_escape(f.gate),
                 json_escape(f.code),
                 json_escape(&f.location),
                 json_escape(&f.detail),
-                json_escape(repair_action_hint(f.code))
+                json_escape(repair_action_hint(f.code)),
+                extra_hints
             )
         })
         .collect::<Vec<_>>()

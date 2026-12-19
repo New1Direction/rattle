@@ -1,0 +1,59 @@
+{
+  "Natural numbers ℕ": {
+    "prefix": ["\\nat", "Nat"],
+    "body": ["ℕ"],
+    "description": "AnTT native natural number type ℕ"
+  },
+  "Function arrow →": {
+    "prefix": ["\\to", "->"],
+    "body": ["→"],
+    "description": "AnTT function arrow →"
+  },
+  "Less than or equal ≤": {
+    "prefix": ["\\le", "<="],
+    "body": ["≤"],
+    "description": "AnTT ≤ operator"
+  },
+  "Path equality ≡": {
+    "prefix": ["\\equiv", "==="],
+    "body": ["≡"],
+    "description": "AnTT cubical path equality ≡"
+  },
+  "Product ×": {
+    "prefix": ["\\times"],
+    "body": ["×"],
+    "description": "AnTT Σ/product operator ×"
+  },
+  "Lambda λ": {
+    "prefix": ["\\lam", "fun"],
+    "body": ["λ ${1:x}. ${0}"],
+    "description": "AnTT lambda abstraction"
+  },
+  "Standard native imports": {
+    "prefix": ["imports", "use-nat"],
+    "body": [
+      "from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌",
+      "from native.Bool use eqb, leb, ltb",
+      "from std.Bool use Bool, cond, ◌&&◌",
+      "from std.Path use refl, ◌≡◌"
+    ],
+    "description": "Standard AnTT native arithmetic & Path equality imports"
+  },
+  "Unfoldable public function": {
+    "prefix": ["ufn", "pubfn"],
+    "body": [
+      "unfoldable pub ${1:my_fn} : ${2:ℕ → ℕ}",
+      "${1:my_fn} ${3:x} = ${0}"
+    ],
+    "description": "Extractable public AnTT function"
+  },
+  "Public specification theorem": {
+    "prefix": ["thm", "pubthm"],
+    "body": [
+      "pub ${1:my_fn}_spec : (${2:x} : ℕ) → ${3:${1:my_fn} ${2:x} ≡ ${2:x}}",
+      "unfolding ${1:my_fn}",
+      "${1:my_fn}_spec ${2:x} = ${0:grind}"
+    ],
+    "description": "Public theorem with unfolding declaration"
+  }
+}
