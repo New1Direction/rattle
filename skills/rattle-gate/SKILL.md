@@ -1,6 +1,6 @@
 ---
 name: rattle-gate
-description: Scaffold, format, verify against specification adversaries, repair via MCP, and extract zero-overflow / zero-OOB Safe Rust, C11, Python (ctypes / NumPy), and multi-thread Apple Metal GPU code from AnTT & Rattle projects using rattle-gate.
+description: Scaffold, format, verify against specification adversaries, repair via MCP, audit legacy C/Rust, and extract zero-overflow / zero-OOB Safe Rust, C11, Python (ctypes / NumPy), WebAssembly (.wasm + HTML5 playground), and multi-thread Apple Metal GPU code from AnTT & Rattle projects using rattle-gate.
 license: Apache-2.0
 ---
 
@@ -24,8 +24,13 @@ rattle-gate fmt
 # 3. Verify all 6 dual-kernel & adversary gates + prove word/shift/slice bounds + extract to build/
 rattle-gate build
 
-# Or extract directly to Safe Rust, C11, multi-thread Apple Metal, or Python (`ctypes` + `-O3` .dylib/.so):
-rattle-gate extract --target python --word-bits 32 --prove-word-bounds --verify-fuzz 25 .
+# Or extract directly to Safe Rust, C11, multi-thread Apple Metal, Python (`ctypes` + `-O3` .dylib/.so), or WebAssembly + HTML5 playground:
+rattle-gate extract --target python --word-bits 32 --prove-word-bounds --byte-abi --verify-fuzz 25 .
+rattle-gate extract --target wasm --playground --word-bits 32 --prove-word-bounds --byte-abi --verify-fuzz 25 --out build/app.wasm .
+
+# Audit existing handwritten legacy C11 or Rust code against a proved AnTT spec (shrinks counterexamples + confirms via antt nf):
+rattle-gate audit --c-file legacy.c .
+rattle-gate harness --kind kani --out kani_proofs.rs .
 
 # 4. Live incremental sub-second ?hole ⊢ goal & beginner hint loop while editing
 rattle-gate watch
@@ -35,8 +40,10 @@ rattle-gate explain SLICE_OOB_UNPROVED
 rattle-gate explain --list
 ```
 
-## Production Extraction Idioms (`v0.6.0+`)
+## Production Extraction Idioms (`v0.7.0+`)
 
+- **Zero-Copy Byte Slices (`--byte-abi` / `byte_slice = fn.param`), Verified Static ROM Tables & Signed `i8->i32`:** Enable `byte_abi = true` in `gate.manifest` (or `--byte-abi` / `--byte-slice fn.param`) to lower `List ℕ` byte buffers to `&[u8]` / `&mut [u8]`, `const uint8_t*` / `uint8_t*`, Metal `uchar*`, zero-copy Python `bytes`/`memoryview`/`bytearray`, and Wasm `Uint8Array` (proving `BYTE_BOUND_UNPROVED` `<= 255` on output byte slices). Zero-parameter `List ℕ` definitions (`pub tbl : List ℕ = tabulate_range 256 ...`) compile via `antt nf` into static ROM tables (`static`, `static const`, Metal `constant`, Wasm Data segment). Two's-complement `bit_and ((bit_xor (bit_and b 255) 128) + 4294967168) 0xFFFFFFFF` lowers directly to hardware `rg_sext8`.
+- **FFI Seam Contracts (`--contracts debug|enforce`), Harnesses & Legacy Audit:** Set `contracts = enforce` (or `--contracts enforce`) to guard FFI entrypoints against out-of-domain callers; generate `kani`, `proptest`, or `c-fuzz` harnesses with `rattle-gate harness`; audit handwritten C/Rust with `rattle-gate audit`.
 - **Zero-OOB Output Buffers & Multi-Thread Metal Grids (`tabulate_range`):** Define `tabulate_range zero f = []` / `tabulate_range (suc k) f = tabulate_range k f ++ [ f k ]` and return `tabulate_range count (λ gid. elem)` (optionally wrapped in `let` / `cond` guards with `[]` fallback). Extracts to `_rg_out: &mut [Word]` in Safe Rust, `RG_OUT_SLICE_PTR _rg_out, rg_word_t _rg_out_cap` in C11, zero-copy Python `ctypes`/NumPy `out=`, and data-parallel `uint _rg_gid [[thread_position_in_grid]]` kernels in Apple Metal!
 - **32/64-Bit Wrapping ARX Ops:** `bit_and (a + b) 0xFFFFFFFF`, `bit_and (a * b) 0xFFFFFFFF`, and `bit_and (x * (2 ^ k)) 0xFFFFFFFF` lower to native wrapping machine instructions (`wrapping_add`/`wrapping_shl` in Rust, `(uint32_t)(a + b)` in C11/Metal) while still proving `k < W` (`SHIFT_WIDTH_UNPROVED`).
 - **Per-Parameter Domain Bounds:** Pin full 32/64-bit word parameters independently of `--max-input` via `param_bound = fn.param | 4294967295` (or `<slice>.len`, `<rec>.<field>`) in `gate.manifest` or `--param-bound fn.param=MAX`.

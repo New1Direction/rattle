@@ -9,7 +9,7 @@ inputs:
     required: false
     default: "true"
   extract-target:
-    description: "Optional code extraction target (`rust`, `c`, `metal`, or `python`)"
+    description: "Optional code extraction target (`rust`, `c`, `metal`, `python`, or `wasm`)"
     required: false
     default: ""
   extract-out:
@@ -35,7 +35,7 @@ inputs:
   release-tag:
     description: "Prebuilt toolchain release tag to install"
     required: false
-    default: "v0.6.0"
+    default: "v0.7.0"
 
 runs:
   using: "composite"

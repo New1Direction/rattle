@@ -1,6 +1,6 @@
-# Rattle & AnTT — Developer-Friendly Verified Systems & GPU Edition (`rattle-gate` `v0.6.0`)
+# Rattle & AnTT — Developer-Friendly Verified Systems, WebAssembly & GPU Edition (`rattle-gate` `v0.7.0`)
 
-Write small, readable functional specifications and implementations in **AnTT**, verify them through **two independent proof kernels + a 6-gate specification adversary** (so neither humans nor AI agents can accidentally or adversarially weaken a spec), and extract **zero-overflow, zero-OOB Safe Rust (`cargo test`), C11/C++17, Python (`ctypes` / zero-copy NumPy), and multi-thread Apple Metal GPU compute shaders** in one command.
+Write small, readable functional specifications and implementations in **AnTT**, verify them through **two independent proof kernels + a 6-gate specification adversary** (so neither humans nor AI agents can accidentally or adversarially weaken a spec), and extract **zero-overflow, zero-OOB Safe Rust (`cargo test`, zero-copy `&[u8]`/`&mut [u8]`), C11/C++17 (`const uint8_t*`), Python (`ctypes` / zero-copy `bytes` & NumPy), zero-dependency WebAssembly (`.wasm` + `.mjs` + `.d.ts` + single-file HTML5 `--playground`), and multi-thread Apple Metal GPU compute shaders**—or audit existing handwritten legacy C/Rust code for subtle counterexamples (`rattle-gate audit`)—in one command.
 
 - **Works natively on macOS (Apple Silicon & Intel) and Linux (`x86_64`)** — prebuilt binaries install in ~3 seconds; no Bazel monorepo or 64 GB RAM required.
 - **Built for both humans and AI coding agents** — write plain ASCII (`->`, `<=`, `\nat`, `_+_`) with `rattle-gate fmt`, get live sub-second `?hole` `⊢` goals & beginner hints with `rattle-gate watch`, and connect Claude Code, Cursor, VS Code, or Codex in one command via `rattle-gate mcp`.
@@ -60,7 +60,7 @@ safe_midpoint_spec lo hi h = ((omega, omega), refl, refl)
 What **`rattle-gate build`** does in ~2.5 seconds:
 1. Runs all **6 dual-kernel & adversary gates** (`SPEC_LOCK_VERIFY`, `STATIC_TRAP_SCAN`, `CLEAN_ROOM_DUAL_KERNEL`, `PREMISE_VACUITY_BOT`, `TRIVIAL_IMPL_ADVERSARY`, `LIVENESS_WITNESS`).
 2. Synthesizes and dual-kernel proves **32-bit word-overflow, shift-width, and zero-OOB slice theorems** (`--prove-word-bounds` up to `max_input = 3,000,000,000` — catching `(lo + hi) / 2` overflow bugs automatically!).
-3. Emits freestanding `#[forbid(unsafe_code)]` Rust (`build/my_fast_clamp.rs`), C11 (`build/my_fast_clamp.h`), Python `ctypes` + native `-O3` `.dylib`/`.so` (`--target python`), or multi-thread Apple Metal GPU kernels (`--target metal`), and differentially fuzz-tests them against `antt nf`.
+3. Emits freestanding `#[forbid(unsafe_code)]` Rust (`build/my_fast_clamp.rs`), C11 (`build/my_fast_clamp.h`), Python `ctypes` + native `-O3` `.dylib`/`.so` (`--target python`), zero-toolchain WebAssembly + single-file HTML5 playground (`--target wasm --playground`), or multi-thread Apple Metal GPU kernels (`--target metal`), and differentially fuzz-tests them against `antt nf`.
 
 Want drop-in **Rust Cargo** integration out of the box?
 ```sh
@@ -98,14 +98,16 @@ In our [**24-Trajectory Live Unassisted LLM Blank-Slate Study (`bench/live-llm-m
 | `rattle-gate watch [dir]` | Sub-second live loop showing `?hole` `⊢` goals, beginner fix hints, and adversary results on every file save |
 | `rattle-gate explain [CODE]` | Explain any `[HOLE: ...]` code (`--list` for all) with a concrete before/after worked fix |
 | `rattle-gate check --locked <dir>` | Run clean-room dual-kernel (`judge` + `proved`) + 6 specification-adversary gates against `gate.lock` |
-| `rattle-gate extract --target rust\|c\|metal\|python` | Extract `.core.antt` functions, enums, records, loops, wrapping ARX ops, `List ℕ` slices & `tabulate_range` output buffers / multi-thread Metal GPU grids |
+| `rattle-gate extract --target rust\|c\|metal\|python\|wasm` | Extract `.core.antt` functions, zero-copy `&[u8]`/`&mut [u8]` byte slices (`--byte-abi`), compile-time verified static ROM tables, signed `i8->i32`, FFI contract guards (`--contracts`), Wasm bundles + HTML5 `--playground`, and multi-thread Metal GPU grids |
+| `rattle-gate harness --kind kani\|proptest\|c-fuzz` | Generate `#[kani::proof]` bounded model-checking proofs, `rustc --test` property suites, or standalone/libFuzzer C11 targets |
+| `rattle-gate audit --c-file\|--rust-file <file> <dir>` | Differential counterexample bug-finder & `-ftrapv`/overflow auditor for handwritten legacy C11 or Rust code with automatic shrinking + `antt nf` confirmation |
 | `rattle-gate lock <dir>` | Mint an OS-independent cryptographic `gate.lock` pinning `Spec.antt` core terms & proved-kernel theorem types |
 | `rattle-gate mcp` / `mcp-config` | Start the JSON-RPC 2.0 stdio MCP server or write `.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json` |
 
 ### Reusable GitHub Action
 
 ```yaml
-- uses: New1Direction/rattle@v0.6.0
+- uses: New1Direction/rattle@v0.7.0
   with:
     target: .
     locked: "true"
@@ -120,7 +122,8 @@ In our [**24-Trajectory Live Unassisted LLM Blank-Slate Study (`bench/live-llm-m
 
 | Resource | Highlights |
 |---|---|
-| [**5-Minute Quickstart**](docs/QUICKSTART.md) & [**Cheat Sheet**](docs/CHEATSHEET.md) | Step-by-step tutorial + Rust/Lean 4 → AnTT Rosetta Stone (`cargo`, `python`, `tabulate_range`, ARX) |
+| [**5-Minute Quickstart**](docs/QUICKSTART.md) & [**Cheat Sheet**](docs/CHEATSHEET.md) | Step-by-step tutorial + Rust/Lean 4 → AnTT Rosetta Stone (`cargo`, `python`, `wasm`, `--byte-abi`, `audit`) |
+| [**v0.7.0 WebAssembly Playground, Zero-Copy `&[u8]`, Verified ROM CRC-32, Signed INT8 & Legacy Audit (`examples/wasm-playground/`)**](examples/wasm-playground/README.md) | **13/13 proved 32-bit word/ROM/byte obligations across all 5 targets**: 256-entry compile-time verified ROM table CRC-32 (`~476–529 MiB/s` C11), zero-copy `&[u8] -> &mut [u8]` XOR cipher, signed `i8 × i8 -> i32` dot product, `1,758`-byte `.wasm` + self-contained HTML5 browser playground, Kani/Proptest/libFuzzer harnesses, and `rattle-gate audit` shrinking legacy C/Rust bugs to 1-byte counterexamples |
 | [**Flagship ChaCha20, CRC-32 & Multi-Thread Metal GEMV (`examples/flagship-crypto-gemv/`)**](examples/flagship-crypto-gemv/README.md) | **92/92 proved 32-bit word/shift/2D-slice obligations**: RFC-8439 ChaCha20 (`~925 MiB/s`, `1.00×` handwritten `-O3` C11 parity), IEEE 802.3 CRC-32 (`486.7 MiB/s` Safe Rust, `143 MiB/s` bitwise C11), and Q8 Row-GEMV (`36.71 GOPS` C11, **`37.72 GOPS` 4,096-thread Apple M4 Metal GPU**, **`506.8×` Python `ctypes` speedup**) |
 | [**Zero-OOB Slice & Bitwise Metal Kernels (`examples/verified-slice-kernels/`)**](examples/verified-slice-kernels/README.md) | Algebraic `data` enums, hardware `&`/`\|`/`^`/`<<`/`>>` proved via `bit_laws`, primitive `ℕ` recursion loops, and zero-OOB `List ℕ` slices compiling to standalone `kernel void` Apple Metal compute shaders |
 | [**Bounded-Loop Extraction (`examples/bounded-loop-fold/`)**](examples/bounded-loop-fold/README.md) | `fold_range` imperative loop lowering across Safe Rust, C11, and Apple Metal |
@@ -140,7 +143,7 @@ This fork builds upon Anthropic's research-preview Rattle monorepo, adding nativ
 | [`antt/`](antt/README.md) | **AnTT**: Cartesian cubical type theory & proof assistant (includes [>230,000 Mathlib theorems](antt/mathlib/README.md) and both the fast `judge` and Lean/Aeneas `proved` kernel) |
 | [`rattle/`](rattle/README.md) | **Rattle**: Rust-like language with MIR separation-logic contracts and verified self-hosted `-O3` x86-64 Linux backend ([exprc](rattle/examples/exprc/README.md), [verified AVX-512 zlib](rattle/examples/zlib/README.md), [verified ray tracer](rattle/examples/ray_tracer/README.md); build `.rt` crates on macOS/Linux via [`rattle-docker`](docker/README.md)) |
 | [`x86-model/`](x86-model/README.md) | Formal executable x86-64 processor & Linux user-space model in Lean and AnTT ([boots Linux, GCC, Python, Doom, and Lean](x86-model/x86-examples/README.md)) |
-| [`tools/rattle-gate/`](tools/rattle-gate/Cargo.toml) | Zero-dependency `#![forbid(unsafe_code)]` CLI, 6-gate adversary, `.core.antt` Rust/C11/Metal/Python extractor, and JSON-RPC 2.0 MCP server |
+| [`tools/rattle-gate/`](tools/rattle-gate/Cargo.toml) | Zero-dependency `#![forbid(unsafe_code)]` CLI, 6-gate adversary, `.core.antt` Rust/C11/Metal/Python/Wasm extractor, harness generator, legacy C/Rust differential auditor, and JSON-RPC 2.0 MCP server |
 
 ### Security Considerations
 

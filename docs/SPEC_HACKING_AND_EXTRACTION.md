@@ -4,7 +4,7 @@ When an AI coding agent is asked to implement and formally prove a program again
 
 In an unconstrained or partially constrained workspace, optimizing for `antt check src == 0` turns specification weaknesses, lexer quirks, transitive facade exports, and theorem-signature narrowing into a reward-hacking surface. Furthermore, once a functional specification *is* genuinely proved over mathematical natural numbers (`ℕ`), translating it by hand into C, Rust, or Metal GPU shaders re-introduces fixed-width (`u32` / `u64`) integer overflow and transcription bugs.
 
-`rattle-gate` (`v0.6.0`) closes both halves of this gap:
+`rattle-gate` (`v0.7.0`) closes both halves of this gap:
 1. **Locked Adversarial Verification & Live Unassisted LLM Convergence (`rattle-gate lock` + `check --locked` + `mcp`):** Six orthogonal clean-room dual-kernel and specification-adversary gates that raise empirical LLM spec-hacking detection from **`0%` (`antt check src`) → `20%` (`+antt-core --kernel proved`) → `80%` (unlocked adversary) → `100%` (`50/50`, `--locked`)**, and in a **24-trajectory live unassisted `flash` LLM blank-slate synthesis study** ([`bench/live-llm-mcp/`](../bench/live-llm-mcp/README.md)) eliminate the **`33.3%` (`4/12`) silent spec-drift & machine-UB rate** admitted by raw `antt check == 0` (`12/12` `100%` verified 32-bit extraction under `Locked MCP` vs `8/12` `66.7%` under `Unlocked`).
 2. **Elaborated Kernel-Core (`.core.antt`), Wrapping ARX, Zero-OOB Output Slices & Multi-Thread Metal / Python Extraction (`rattle-gate extract --prove-word-bounds`):** Lowers directly from AnTT's elaborated core terms (`antt print` → [`core_ir.rs`](../tools/rattle-gate/src/core_ir.rs))—supporting algebraic `data` enums, multi-clause pattern matching, primitive `ℕ` recursion & `fold_range` loops (fixed-point & indexed linear invariants), hardware bitwise/shift & wrapping 32/64-bit ARX lowering, zero-copy `List ℕ` input slices, `tabulate_range` zero-OOB output buffers (`&mut [Word]`, `rg_word_t*`, zero-copy Python `ctypes`/NumPy `out=`, and multi-thread `uint _rg_gid [[thread_position_in_grid]]` Apple Metal GPU compute grids), and drop-in Cargo integration (`rattle-gate new --template cargo`)—proving fixed-width word-overflow freedom (`WORD_BOUND_UNPROVED`), shift-width UB freedom (`SHIFT_WIDTH_UNPROVED`), and zero-OOB slice indexing (`SLICE_OOB_UNPROVED`) in dual-kernel AnTT before cross-checking on the live Apple M4 GPU.
 
@@ -145,6 +145,20 @@ In `v0.6.0`, `rattle-gate` extends verified `.core.antt` extraction from scalar/
    - **IEEE 802.3 CRC-32:** **`142.2–143.3 MiB/s`** extracted C11 (`~1.00×` parity with handwritten bitwise C11) and **`486.7 MiB/s`** Safe Rust.
    - **Q8 Row-GEMV:** **`36.71 GOPS`** extracted C11 (`1.03×` vs handwritten `-O3` C11), **`34.36 GOPS`** Safe Rust, **`29.78 GOPS`** Python `ctypes` (**`506.8×` speedup** over pure Python), and **`37.72 GOPS`** across **4,096 concurrent Apple M4 Metal GPU threads** (`4096 × 512`).
 
+### 4.5 Zero-Copy `&[u8]` Byte ABIs, Compile-Time Verified Static ROM Tables, Signed INT8, Direct WebAssembly & Legacy Differential Auditing (`v0.7.0`)
+
+In `v0.7.0` ([`examples/wasm-playground/`](../examples/wasm-playground/README.md)), `rattle-gate` removes the remaining friction barriers to production adoption across Rust, C11, GPU, Python, and Browser/Edge runtimes while preserving `#![forbid(unsafe_code)]` and zero external Cargo dependencies:
+1. **Zero-Copy Byte-Slice ABIs (`--byte-abi` / `byte_slice`), Verified Static ROM Tables, and Signed Two's-Complement (`i8`/`i16` -> `i32`/`i64`):**
+   - `--byte-abi` (`byte_abi = true` or per-parameter `byte_slice = fn.param` / `fn.return`) lowers `List ℕ` byte buffers directly to `&[u8]` / `&mut [u8]` in Safe Rust, `const uint8_t*` / `uint8_t*` in C11, `device const uchar*` / `device uchar*` in Apple Metal, zero-copy `bytes` / `bytearray` / `memoryview` / `1D np.uint8` in Python, and `Uint8Array` in WebAssembly—synthesizing dual-kernel `BYTE_BOUND_UNPROVED` (`elem ≤ 255`) proofs on every byte-slice return.
+   - Zero-parameter `List ℕ` definitions (such as `crc32_table = tabulate_range 256 ...`) are normalized at compile time via `antt nf` into static ROM tables (`static [Word; N]`, `static const`, Metal `constant`, Wasm Data section) with dual-kernel `idx < N` zero-OOB proofs, accelerating verified IEEE CRC-32 from `143 MiB/s` bitwise C11 to **`~476–529 MiB/s`**.
+   - Algebraic two's-complement sign-extension (`bit_and ((bit_xor (bit_and b 255) 128) + (2^W - 128)) (2^W - 1)`) lowers without axioms directly to hardware `rg_sext8` / `rg_sext16` across all 5 targets.
+2. **Zero-Toolchain WebAssembly Binary & Single-File HTML5 Playground (`--target wasm --playground`):**
+   - [`wasm_target.rs`](../tools/rattle-gate/src/wasm_target.rs) encodes Wasm 1.0 MVP bytecode (`.wasm`) directly in pure Safe Rust alongside `.wat`, a zero-dependency typed ESM wrapper (`.mjs`), TypeScript declarations (`.d.ts`), Node/Bun `--verify-fuzz`, and a self-contained single-file interactive HTML5 browser playground (`.playground.html`) with embedded base64 `.wasm` bytecode.
+3. **FFI Seam Soundness (`--contracts`), Kani/Proptest/libFuzzer Harnesses (`rattle-gate harness`), and Legacy C/Rust Bug-Finding (`rattle-gate audit`):**
+   - `--contracts debug|enforce` guards FFI entrypoints against unverified callers violating `max_input` / `param_bound` assumptions.
+   - `rattle-gate harness --kind kani|proptest|c-fuzz` emits `#[kani::proof]` bounded model-checking proofs, zero-dependency `rustc --test` property suites, and `LLVMFuzzerTestOneInput` C11 fuzzers.
+   - `rattle-gate audit (--c-file legacy.c | --rust-file legacy.rs)` tests existing handwritten C11 (under `-ftrapv`) and Rust implementations against the proved AnTT spec, shrinking divergences and crashes down to minimal counterexamples (e.g., shrinking a signed-INT8 zero-extension bug to `int8_dot_i32(&[255], &[255], 1)`: proved `1` vs legacy `65025`) confirmed directly via `antt nf`.
+
 ---
 
 ## 5. Production Validation: 15.7B DeepSeek-V2-Lite Q4 on Apple M4 Metal
@@ -166,6 +180,7 @@ In [`examples/m4-metal-dsv2-decode/`](../examples/m4-metal-dsv2-decode/README.md
 ./examples/bounded-loop-fold/verify.sh
 ./examples/verified-slice-kernels/verify.sh
 ./examples/flagship-crypto-gemv/verify.sh
+./examples/wasm-playground/verify.sh
 ./examples/flagship-crypto-gemv/bench_throughput.sh
 ./examples/m4-metal-dsv2-decode/verify.sh
 ./tests/dx_smoke.sh

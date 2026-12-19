@@ -21,10 +21,10 @@ use std::process::Command;
 
 use crate::ToolPaths;
 use crate::extract::{
-    BinOp, IrEnum, IrExpr, IrFn, IrModule, IrRecord, IrType, annotate_expr_types,
+    BinOp, IrEnum, IrExpr, IrFn, IrModule, IrRecord, IrRomTable, IrType, annotate_expr_types,
     collect_antt_files, sanitize_ident,
 };
-use crate::read_project_name;
+use crate::{parse_antt_cons_list, read_project_name};
 
 pub(crate) fn parse_project_core_ir(
     tools: &ToolPaths,
@@ -180,15 +180,24 @@ pub(crate) fn parse_project_core_ir(
         }
     }
 
-    let ctx = LowerCtx {
+    let mut ctx = LowerCtx {
         impl_mod: impl_mod.clone(),
         rec_by_qual,
         rec_map,
         enum_by_qual,
         variant_by_qual,
+        rom_by_qual: BTreeMap::new(),
     };
-    let (fns, skipped) =
-        parse_and_lower_core_fns(&impl_core, &pub_surface_names, &external_bodies, &ctx);
+    let (fns, rom_tables, skipped) = parse_and_lower_core_fns(
+        tools,
+        &impl_path,
+        &impl_surface,
+        cache_sandbox,
+        &impl_core,
+        &pub_surface_names,
+        &external_bodies,
+        &mut ctx,
+    );
 
     Ok(IrModule {
         impl_mod,
@@ -196,6 +205,7 @@ pub(crate) fn parse_project_core_ir(
         enum_origins,
         records,
         rec_origins,
+        rom_tables,
         fns,
         skipped,
     })
@@ -510,6 +520,7 @@ struct LowerCtx {
     rec_map: BTreeMap<String, IrRecord>,
     enum_by_qual: BTreeMap<String, IrEnum>,
     variant_by_qual: BTreeMap<String, (String, String)>,
+    rom_by_qual: BTreeMap<String, (String, usize)>,
 }
 
 fn collect_module_core_bodies(
@@ -575,12 +586,17 @@ fn collect_module_core_bodies(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_and_lower_core_fns(
+    tools: &ToolPaths,
+    impl_path: &Path,
+    impl_surface: &str,
+    cache_sandbox: &Path,
     impl_core: &str,
     pub_surface_names: &BTreeSet<String>,
     external_bodies: &BTreeMap<String, CoreTerm>,
-    ctx: &LowerCtx,
-) -> (Vec<IrFn>, Vec<(String, String)>) {
+    ctx: &mut LowerCtx,
+) -> (Vec<IrFn>, Vec<IrRomTable>, Vec<(String, String)>) {
     let mut raw_defs: Vec<(String, bool, String, String)> = Vec::new();
     let mut seen_unfolding: BTreeSet<String> = BTreeSet::new();
 
@@ -632,13 +648,50 @@ fn parse_and_lower_core_fns(
     }
 
     let mut fns: Vec<IrFn> = Vec::new();
+    let mut rom_tables: Vec<IrRomTable> = Vec::new();
     let mut fn_arities: BTreeMap<String, usize> = BTreeMap::new();
     let mut all_local_bodies: BTreeMap<String, CoreTerm> = external_bodies.clone();
     let mut skipped: Vec<(String, String)> = Vec::new();
 
+    // Collect all local definition names so compile-time ROM table evaluation can unfold helpers
+    let all_impl_def_names: Vec<String> = raw_defs
+        .iter()
+        .map(|(nm, _, _, _)| nm.clone())
+        .collect();
+
     for (raw_name, is_poly, sig_str, body_str) in raw_defs {
         let is_pub = pub_surface_names.is_empty() || pub_surface_names.contains(&raw_name);
         let clean_name = sanitize_ident(&raw_name);
+
+        // Discover zero-parameter `List ℕ` definitions (`pub` or private) as compile-time verified ROM tables!
+        if !is_poly
+            && !matches!(raw_name.as_str(), "fold_range" | "tabulate_range")
+            && let Some((ref sp, ref rty)) =
+                parse_core_fn_signature(&sig_str, &ctx.rec_by_qual, &ctx.enum_by_qual)
+            && sp.is_empty()
+            && *rty == IrType::SliceNat
+            && let Some(elems) = eval_rom_table_via_antt_nf(
+                tools,
+                impl_path,
+                impl_surface,
+                cache_sandbox,
+                &raw_name,
+                &all_impl_def_names,
+            )
+        {
+            let elem_max = elems.iter().copied().max().unwrap_or(0);
+            ctx.rom_by_qual.insert(
+                format!("{}.{raw_name}", ctx.impl_mod),
+                (clean_name.clone(), elems.len()),
+            );
+            rom_tables.push(IrRomTable {
+                name: clean_name,
+                is_pub,
+                elems,
+                elem_max,
+            });
+            continue;
+        }
 
         // Parse core term even for private helpers so public functions calling private helpers can inline them!
         let parsed_term =
@@ -787,7 +840,55 @@ fn parse_and_lower_core_fns(
         }
     }
 
-    (fns, skipped)
+    (fns, rom_tables, skipped)
+}
+
+fn eval_rom_table_via_antt_nf(
+    tools: &ToolPaths,
+    impl_path: &Path,
+    orig_surface: &str,
+    cache_sandbox: &Path,
+    raw_name: &str,
+    all_impl_defs: &[String],
+) -> Option<Vec<u64>> {
+    let mut unfolds: Vec<&str> = all_impl_defs
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    unfolds.sort_unstable();
+    unfolds.dedup();
+    let probe = format!(
+        "{orig_surface}\n\nunfoldable __rg_rom_probe : List ℕ\nunfolding {}\n__rg_rom_probe = {raw_name}\n",
+        unfolds.join(" ")
+    );
+    fs::write(impl_path, probe).ok()?;
+    let out = Command::new(&tools.antt)
+        .env("ANTT_CACHE_DIR", cache_sandbox)
+        .args(["nf", "--process-memory", "6GiB"])
+        .arg(impl_path)
+        .arg("__rg_rom_probe")
+        .output();
+    let _ = fs::write(impl_path, orig_surface);
+    let out = out.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout.lines().next_back()?.trim();
+    if last == "[]" {
+        return Some(Vec::new());
+    }
+    let atoms = parse_antt_cons_list(last);
+    if atoms.is_empty() {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(atoms.len());
+    for a in atoms {
+        let t = a.trim().trim_start_matches('(').trim_end_matches(')').trim();
+        vals.push(t.parse::<u64>().ok()?);
+    }
+    Some(vals)
 }
 
 fn is_tabulate_return_expr(e: &IrExpr) -> bool {
@@ -1321,6 +1422,7 @@ fn normalize_core(
                 !matches!(short.as_str(), "fold_range" | "tabulate_range")
             };
             if allow_inline
+                && !ctx.rom_by_qual.contains_key(s)
                 && !ctx.variant_by_qual.contains_key(s)
                 && !ctx.rec_by_qual.contains_key(s)
                 && let Some(priv_body) = local_bodies.get(s)
@@ -2176,16 +2278,31 @@ fn lower_app_to_ir(
                 let v = lower_norm_to_ir(args.last().unwrap(), ctx, extracted_fns, fresh_id)?;
                 Ok(IrExpr::SomeVal(Box::new(v)))
             }
-            // Zero-copy read-only `List ℕ` slice operations (`native.List`)
+            // Zero-copy read-only `List ℕ` slice & compile-time verified ROM table operations (`native.List`)
             "native.List.length" if args.len() >= 2 => {
-                let xs = expect_slice_var(args.last().unwrap())?;
+                let target = args.last().unwrap();
+                if let CoreTerm::Sym(sym) = target
+                    && let Some((_, rom_len)) = ctx.rom_by_qual.get(sym)
+                {
+                    return Ok(IrExpr::NatLit(*rom_len as u64));
+                }
+                let xs = expect_slice_var(target)?;
                 Ok(IrExpr::SliceLen(xs))
             }
             "native.List.get_or" if args.len() >= 4 => {
                 let n = args.len();
-                let xs = expect_slice_var(&args[n - 3])?;
                 let idx = lower_norm_to_ir(&args[n - 2], ctx, extracted_fns, fresh_id)?;
                 let def = lower_norm_to_ir(&args[n - 1], ctx, extracted_fns, fresh_id)?;
+                if let CoreTerm::Sym(sym) = &args[n - 3]
+                    && let Some((rom_name, _)) = ctx.rom_by_qual.get(sym)
+                {
+                    return Ok(IrExpr::RomGetOr {
+                        table: rom_name.clone(),
+                        idx: Box::new(idx),
+                        default: Box::new(def),
+                    });
+                }
+                let xs = expect_slice_var(&args[n - 3])?;
                 Ok(IrExpr::SliceGetOr {
                     slice_var: xs,
                     idx: Box::new(idx),
@@ -2194,8 +2311,25 @@ fn lower_app_to_ir(
             }
             "native.List.get_elem?" if args.len() >= 3 => {
                 let n = args.len();
-                let xs = expect_slice_var(&args[n - 2])?;
                 let idx = lower_norm_to_ir(&args[n - 1], ctx, extracted_fns, fresh_id)?;
+                if let CoreTerm::Sym(sym) = &args[n - 2]
+                    && let Some((rom_name, rom_len)) = ctx.rom_by_qual.get(sym)
+                {
+                    return Ok(IrExpr::Cond(
+                        Box::new(IrExpr::Bin(
+                            BinOp::Lt,
+                            Box::new(idx.clone()),
+                            Box::new(IrExpr::NatLit(*rom_len as u64)),
+                        )),
+                        Box::new(IrExpr::SomeVal(Box::new(IrExpr::RomGetOr {
+                            table: rom_name.clone(),
+                            idx: Box::new(idx),
+                            default: Box::new(IrExpr::NatLit(0)),
+                        }))),
+                        Box::new(IrExpr::NoneLit(Some(IrType::Nat))),
+                    ));
+                }
+                let xs = expect_slice_var(&args[n - 2])?;
                 Ok(IrExpr::SliceGetElem {
                     slice_var: xs,
                     idx: Box::new(idx),

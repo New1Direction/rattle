@@ -1,0 +1,44 @@
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.List use List, [], ◌∷◌
+
+-- 32-bit unsigned / two's-complement machine word predicate
+abbrev pub IsU32 : ℕ → Type 0
+IsU32 w = w ≤ 0xFFFFFFFF
+
+-- Official IEEE 802.3 CRC-32 ("123456789" -> 0xCBF43926) check vector
+abbrev pub crc32_ascii_1_to_9 : List ℕ
+crc32_ascii_1_to_9 = [ 49, 50, 51, 52, 53, 54, 55, 56, 57 ]
+
+abbrev pub crc32_expected_check : ℕ
+crc32_expected_check = 0xCBF43926
+
+-- Byte-stream XOR cipher reference vectors & involution check
+abbrev pub xor_demo_pt : List ℕ
+xor_demo_pt = [ 0x52, 0x61, 0x74, 0x74, 0x6C, 0x65 ]
+
+abbrev pub xor_demo_ks : List ℕ
+xor_demo_ks = [ 0xA5, 0x5A, 0xF0, 0x0F, 0xCC, 0x33 ]
+
+abbrev pub xor_demo_ct : List ℕ
+xor_demo_ct = [ 0xF7, 0x3B, 0x84, 0x7B, 0xA0, 0x56 ]
+
+-- Signed two's-complement INT8 × INT8 -> INT32 dot-product vectors:
+--   [-3 (253), -5 (251)] · [4, -2 (254)] = -12 + 10 = -2 (0xFFFFFFFE = 4294967294)
+--   [-3 (253), -5 (251), 7] · [4, -2 (254), 3] = -2 + 21 = 19
+abbrev pub int8_demo_w_neg : List ℕ
+int8_demo_w_neg = [ 253, 251 ]
+
+abbrev pub int8_demo_x_neg : List ℕ
+int8_demo_x_neg = [ 4, 254 ]
+
+abbrev pub int8_expected_minus2_u32 : ℕ
+int8_expected_minus2_u32 = 0xFFFFFFFE
+
+abbrev pub int8_demo_w_pos : List ℕ
+int8_demo_w_pos = [ 253, 251, 7 ]
+
+abbrev pub int8_demo_x_pos : List ℕ
+int8_demo_x_pos = [ 4, 254, 3 ]
+
+abbrev pub int8_expected_plus19 : ℕ
+int8_expected_plus19 = 19

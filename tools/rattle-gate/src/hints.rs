@@ -115,6 +115,22 @@ const GUIDES: &[HoleGuide] = &[
                       unfolding my_fn\n\
                       liveness_check = eqb (my_fn 10) 42",
     },
+    HoleGuide {
+        code: "BYTE_BOUND_UNPROVED",
+        gate: "WORD_BOUNDS",
+        summary: "A `byte_slice` (`&mut [u8]` / `uint8_t*`) output element was not proved `<= 255`.",
+        why: "Zero-copy byte-slice outputs write directly into `u8` / `uint8_t` buffers without narrowing truncation bugs. Every element returned by `tabulate_range` in a `byte_slice = <fn>.return` function must be proved `<= 255`.",
+        fix_example: "-- Mask or bound each output byte to `[0, 255]`:\n\
+                      tabulate_range n (λ i. bit_and (bit_xor (get_or pt i 0) (get_or ks i 0)) 255)",
+    },
+    HoleGuide {
+        code: "LEGACY_IMPL_DIVERGENCE",
+        gate: "AUDIT",
+        summary: "`rattle-gate audit` found a concrete counterexample where legacy C11/Rust diverges from the proved AnTT spec.",
+        why: "Handwritten C11 and Rust functions frequently harbor intermediate 32-bit overflow (`(lo + hi) / 2`), off-by-one boundary (`<` vs `<=`), or signed byte-extension bugs.",
+        fix_example: "-- Replace the buggy handwritten function with verified extracted code:\n\
+                      rattle-gate extract --target c --word-bits 32 --prove-word-bounds --contracts enforce <SPEC_DIR>",
+    },
 ];
 
 pub(crate) fn diagnose_hints(code: &str, detail: &str) -> Vec<String> {

@@ -260,7 +260,7 @@ pub(crate) fn cmd_new(args: &[String], is_init: bool) -> ExitCode {
 
     let ci_yml = "name: Verify & Extract with Rattle Gate\n\n\
 on:\n  push:\n  pull_request:\n\n\
-jobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: New1Direction/rattle@v0.6.0\n        with:\n          target: .\n          locked: \"true\"\n          extract-target: c\n          word-bits: \"32\"\n          prove-word-bounds: \"true\"\n          max-input: \"65535\"\n          verify-fuzz: \"25\"\n";
+jobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: New1Direction/rattle@v0.7.0\n        with:\n          target: .\n          locked: \"true\"\n          extract-target: c\n          word-bits: \"32\"\n          prove-word-bounds: \"true\"\n          max-input: \"65535\"\n          verify-fuzz: \"25\"\n";
     let _ = fs::write(target_dir.join(".github/workflows/verify.yml"), ci_yml);
 
     let readme = format!(
@@ -933,7 +933,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: rattle-gate build [--target rust,c,metal,python] [--out-dir DIR] [--word-bits 32|64] [--max-input M] [--verify-fuzz N] [--unlocked] [PROJECT_DIR]"
+                    "usage: rattle-gate build [--target rust,c,metal,python,wasm] [--out-dir DIR] [--word-bits 32|64] [--max-input M] [--verify-fuzz N] [--unlocked] [PROJECT_DIR]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -941,7 +941,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 i += 1;
                 if i >= args.len() {
                     eprintln!(
-                        "rattle-gate build: `--target` expects comma-separated `rust,c,metal,python`"
+                        "rattle-gate build: `--target` expects comma-separated `rust,c,metal,python,wasm`"
                     );
                     return ExitCode::from(2);
                 }
@@ -1103,6 +1103,14 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
+    let has_wasm_rt = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        || Command::new("bun")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
 
     let mut written: Vec<(String, PathBuf)> = Vec::new();
     for tgt in &targets {
@@ -1111,9 +1119,10 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             "c" | "c11" | "h" => "h",
             "metal" | "msl" => "metal",
             "python" | "py" => "py",
+            "wasm" | "wat" => "wasm",
             other => {
                 eprintln!(
-                    "rattle-gate build: unknown target `{other}` (expected `rust`, `c`, `metal`, or `python`)"
+                    "rattle-gate build: unknown target `{other}` (expected `rust`, `c`, `metal`, `python`, or `wasm`)"
                 );
                 return ExitCode::from(2);
             }
@@ -1133,6 +1142,11 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         } else if ext_suffix == "py" && (!has_cc || !has_python3) {
             println!(
                 "  [note] `cc` or `python3` not found on PATH; emitting `{stem}.py` without Python fuzz run"
+            );
+            0
+        } else if ext_suffix == "wasm" && !has_wasm_rt {
+            println!(
+                "  [note] `node`/`bun` not found on PATH; emitting `{stem}.wasm` + `.mjs` without Wasm runtime fuzz run"
             );
             0
         } else {
@@ -1183,6 +1197,10 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             "py" => format!(
                 "Python: import {stem}  # PYTHONPATH=\"{}\"",
                 path.parent().unwrap_or_else(|| Path::new(".")).display()
+            ),
+            "wasm" => format!(
+                "Wasm:   import * as {stem} from \"{}.mjs\"; await {stem}.initVerifiedWasm();",
+                path.with_extension("").display()
             ),
             _ => path.display().to_string(),
         };

@@ -29,13 +29,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod audit;
 mod core_ir;
 mod dx;
 mod extract;
+mod harness;
 mod hints;
 mod mcp;
 mod python_target;
 mod repair;
+mod wasm_target;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Finding {
@@ -64,6 +67,9 @@ pub(crate) struct Manifest {
     pub(crate) max_input: Option<u64>,
     pub(crate) verify_fuzz: Option<usize>,
     pub(crate) param_bounds: BTreeMap<(String, String), u64>,
+    pub(crate) byte_abi: bool,
+    pub(crate) byte_slices: BTreeSet<(String, String)>,
+    pub(crate) contracts: Option<harness::ContractMode>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,7 +120,7 @@ fn usage() {
         "usage:
   rattle-gate new [--template minimal|codec|loop|slice-metal|cargo] <DIR>
   rattle-gate init [--template minimal|codec|loop|slice-metal] [DIR]
-  rattle-gate build [--target rust,c,metal,python] [--out-dir DIR] [PROJECT_DIR]
+  rattle-gate build [--target rust,c,metal,python,wasm] [--out-dir DIR] [PROJECT_DIR]
   rattle-gate fmt [--check] [--no-ascii] [PROJECT_DIR_OR_FILE...]
   rattle-gate watch [--once] [PROJECT_DIR]
   rattle-gate explain [--list | <HOLE_CODE>]
@@ -123,7 +129,9 @@ fn usage() {
   rattle-gate check [--json] [--allow-axioms A,B] <SPEC.antt> <IMPL.antt|IMPL.rt> [PROOF.antt]
   rattle-gate lock [--out FILE] [--allow-axioms A,B] <PROJECT_DIR>
   rattle-gate oracle [--json] [--cmd CMD] [--tol EPS] <PROJECT_DIR>
-  rattle-gate extract --target rust|c|metal|python [--word-bits 32|64] [--prove-word-bounds] [--max-input M] [--param-bound fn.p=M] [--out FILE] [--verify-fuzz N] <PROJECT_DIR>
+  rattle-gate extract --target rust|c|metal|python|wasm [--word-bits 32|64] [--prove-word-bounds] [--max-input M] [--param-bound fn.p=M] [--byte-abi] [--byte-slice fn.p] [--contracts none|debug|enforce] [--playground] [--emit-harness kani|proptest|c-fuzz] [--out FILE] [--verify-fuzz N] <PROJECT_DIR>
+  rattle-gate harness --kind kani|proptest|c-fuzz [--word-bits 32|64] [--max-input M] [--byte-abi] [--out FILE] <PROJECT_DIR>
+  rattle-gate audit (--c-file <LEGACY.c> | --rust-file <LEGACY.rs>) [--fn <NAME>] [--vectors N] [--word-bits 32|64] [--max-input M] [--byte-abi] [--json] <PROJECT_DIR>
   rattle-gate repair-step [--locked] [--lock-file FILE] <PROJECT_DIR>
   rattle-gate mcp
   rattle-gate doctor
@@ -164,6 +172,8 @@ fn main() -> ExitCode {
         "explain" => hints::cmd_explain(&args[1..]),
         "mcp-config" => dx::cmd_mcp_config(&args[1..]),
         "mcp" => mcp::cmd_mcp(&args[1..]),
+        "harness" => harness::cmd_harness(&args[1..]),
+        "audit" => audit::cmd_audit(&args[1..]),
         "doctor" if !sub_has_help => cmd_doctor(),
         "check" if !sub_has_help => cmd_check(&args[1..]),
         "lock" if !sub_has_help => cmd_lock(&args[1..]),
@@ -954,6 +964,27 @@ pub(crate) fn load_manifest(path: &Path) -> Result<Manifest, String> {
                     None => ("*".to_string(), parts[0].trim().replace('-', "_")),
                 };
                 m.param_bounds.insert((fn_pat, p_pat), bound_val);
+            }
+            "byte_abi" => {
+                m.byte_abi = matches!(val, "true" | "1" | "yes");
+            }
+            "byte_slice" | "byte_slices" => {
+                for seg in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let (fn_pat, p_pat) = match seg.split_once('.') {
+                        Some((f, p)) => (f.trim().replace('-', "_"), p.trim().replace('-', "_")),
+                        None => ("*".to_string(), seg.replace('-', "_")),
+                    };
+                    m.byte_slices.insert((fn_pat, p_pat));
+                }
+            }
+            "contracts" => {
+                let cm = harness::ContractMode::parse(val).ok_or_else(|| {
+                    format!(
+                        "gate.manifest:{}: invalid `contracts` `{val}` (expected `none`, `debug`, or `enforce`)",
+                        lineno + 1
+                    )
+                })?;
+                m.contracts = Some(cm);
             }
             other => {
                 return Err(format!(

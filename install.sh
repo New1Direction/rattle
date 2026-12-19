@@ -17,7 +17,7 @@ SKILLS_DIR="${RATTLE_SKILLS_DIR:-$HOME/.agents/skills}"
 INSTALL_SKILLS=1
 INSTALL_EDITOR=1
 FROM_SOURCE=0
-RELEASE_TAG="${RATTLE_RELEASE_TAG:-v0.6.0}"
+RELEASE_TAG="${RATTLE_RELEASE_TAG:-v0.7.0}"
 CLONE_DIR="${RATTLE_HOME:-$HOME/.local/share/rattle}"
 REPO_SLUG="${RATTLE_REPO_SLUG:-New1Direction/rattle}"
 REPO_URL="${RATTLE_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
@@ -47,7 +47,7 @@ usage: ./install.sh [--from-source] [--prefix DIR] [--no-skills] [--no-editor]
 Installs:
   - antt          (native macOS arm64/x86_64 & Linux proof assistant with declaration cache & memory guard)
   - antt-core     (dual-kernel verifier including the Aeneas/Lean-proved kernel --kernel proved)
-  - rattle-gate   (new/build/fmt/watch/explain/check/extract/mcp 6-gate verifier & code extractor)
+  - rattle-gate   (new/build/fmt/watch/explain/check/extract/harness/audit/mcp 6-gate verifier & Rust/C11/Metal/Python/Wasm extractor)
   - rattle        (native Stage-5 O3 compiler + stdlib .rti on x86_64 Linux)
   - rattle-docker (ghcr.io/new1direction/rattle:latest wrapper for compiling .rt on macOS/Linux)
   - Agent skills  (~/.agents/skills/{antt,rattle,rattle-gate}) & VS Code / Cursor .antt extension
@@ -97,7 +97,7 @@ INSTALLED_PREBUILT=0
 
 if [[ "$FROM_SOURCE" -eq 0 && -n "$TARGET_TRIPLE" ]]; then
   TMP_DL="$(mktemp -d)"
-  for TRY_TAG in "$RELEASE_TAG" "v0.5.0" "v0.4.0" "v0.3.0" "v0.2.0" "v0.1.0"; do
+  for TRY_TAG in "$RELEASE_TAG" "v0.6.0" "v0.5.0" "v0.4.0" "v0.3.0" "v0.2.0" "v0.1.0"; do
     ASSET="rattle-${TRY_TAG}-${TARGET_TRIPLE}.tar.gz"
     URL="https://github.com/${REPO_SLUG}/releases/download/${TRY_TAG}/${ASSET}"
     if curl -fsSL "$URL" -o "$TMP_DL/$ASSET" 2>/dev/null; then

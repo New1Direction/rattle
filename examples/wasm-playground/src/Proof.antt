@@ -1,0 +1,92 @@
+from Prim.Native.Nat use bit_and, bit_xor, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
+from native.Bits use bit_laws, bit_xor-lt-two-pow
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, ◌&&◌
+from std.List use List, []
+from std.Path use refl, ◌≡◌
+from wasm_playground.Impl use
+    crc32_ieee_fast, crc32_table, fold_range, int8_dot_i32, tabulate_range, xor_stream_bytes
+from wasm_playground.Spec use
+    IsU32, crc32_ascii_1_to_9, crc32_expected_check, int8_demo_w_neg, int8_demo_w_pos,
+    int8_demo_x_neg, int8_demo_x_pos, int8_expected_minus2_u32, int8_expected_plus19, xor_demo_ct,
+    xor_demo_ks, xor_demo_pt
+
+-- Helper: `fold_range` preserves any numeric invariant `P c = (c ≤ 0xFFFFFFFF)`
+fold_u32_inv : (k init : ℕ) (step : ℕ → ℕ → ℕ)
+  → init ≤ 0xFFFFFFFF
+  → ((acc i : ℕ) → acc ≤ 0xFFFFFFFF → step acc i ≤ 0xFFFFFFFF)
+  → fold_range k init step ≤ 0xFFFFFFFF
+unfolding fold_range
+fold_u32_inv zero init step h0 hs = h0
+fold_u32_inv (suc k) init step h0 hs =
+  hs (fold_range k init step) k (fold_u32_inv k init step h0 hs)
+
+-- 1. 256-entry ROM table IEEE 802.3 CRC-32 universal 32-bit range soundness,
+--    table length == 256, official `"123456789" -> 0xCBF43926`, and empty identity.
+pub crc32_ieee_fast_spec : (bytes : List ℕ) (n : ℕ)
+  → IsU32 (crc32_ieee_fast bytes n)
+    × (length crc32_table ≡ 256)
+    × (crc32_ieee_fast crc32_ascii_1_to_9 9 ≡ crc32_expected_check)
+    × (crc32_ieee_fast [] 0 ≡ 0)
+unfolding crc32_ieee_fast crc32_table fold_range tabulate_range
+crc32_ieee_fast_spec bytes n =
+  let lim = min n (length bytes) in
+  let hloop : fold_range lim 0xFFFFFFFF
+        (λ crc i.
+          let b = bit_and (get_or bytes i 0) 0xFF in
+          let idx = bit_and (bit_xor crc b) 0xFF in
+          let t = bit_and (get_or crc32_table idx 0) 0xFFFFFFFF in
+          bit_xor (crc / (2 ^ 8)) t)
+        ≤ 0xFFFFFFFF =
+    fold_u32_inv lim 0xFFFFFFFF
+      (λ crc i.
+        let b = bit_and (get_or bytes i 0) 0xFF in
+        let idx = bit_and (bit_xor crc b) 0xFF in
+        let t = bit_and (get_or crc32_table idx 0) 0xFFFFFFFF in
+        bit_xor (crc / (2 ^ 8)) t)
+      omega
+      (λ crc i hcrc. grind (bit_laws, bit_xor-lt-two-pow 32)) in
+  (grind (bit_laws, bit_xor-lt-two-pow 32, hloop), refl, refl, refl)
+
+-- 2. Zero-copy byte-slice XOR cipher exact encryption, roundtrip decryption involution, and empty guard
+pub xor_stream_bytes_spec :
+    (xor_stream_bytes xor_demo_pt xor_demo_ks 6 ≡ xor_demo_ct)
+    × (xor_stream_bytes (xor_stream_bytes xor_demo_pt xor_demo_ks 6) xor_demo_ks 6 ≡ xor_demo_pt)
+    × (xor_stream_bytes xor_demo_pt [] 6 ≡ [])
+unfolding xor_stream_bytes tabulate_range
+xor_stream_bytes_spec = (refl, refl, refl)
+
+-- 3. Signed two's-complement INT8 × INT8 -> INT32 dot-product universal 32-bit range soundness,
+--    negative signed accumulation (`-2 -> 0xFFFFFFFE`), positive signed accumulation (`19`), and empty zero.
+pub int8_dot_i32_spec : (w x : List ℕ) (n : ℕ)
+  → IsU32 (int8_dot_i32 w x n)
+    × (int8_dot_i32 int8_demo_w_neg int8_demo_x_neg 2 ≡ int8_expected_minus2_u32)
+    × (int8_dot_i32 int8_demo_w_pos int8_demo_x_pos 3 ≡ int8_expected_plus19)
+    × (int8_dot_i32 [] [] 0 ≡ 0)
+unfolding int8_dot_i32 fold_range
+int8_dot_i32_spec w x n =
+  let lim = min n (min (length w) (length x)) in
+  let hloop : fold_range lim 0
+        (λ acc i.
+          let wi = bit_and ((bit_xor (bit_and (get_or w i 0) 255) 128) + 4294967168) 0xFFFFFFFF in
+          let xi = bit_and ((bit_xor (bit_and (get_or x i 0) 255) 128) + 4294967168) 0xFFFFFFFF in
+          bit_and (acc + bit_and (wi * xi) 0xFFFFFFFF) 0xFFFFFFFF)
+        ≤ 0xFFFFFFFF =
+    fold_u32_inv lim 0
+      (λ acc i.
+        let wi = bit_and ((bit_xor (bit_and (get_or w i 0) 255) 128) + 4294967168) 0xFFFFFFFF in
+        let xi = bit_and ((bit_xor (bit_and (get_or x i 0) 255) 128) + 4294967168) 0xFFFFFFFF in
+        bit_and (acc + bit_and (wi * xi) 0xFFFFFFFF) 0xFFFFFFFF)
+      omega
+      (λ acc i hacc. grind bit_laws) in
+  (hloop, refl, refl, refl)
+
+-- Computational liveness witness covering all 3 v0.7.0 pillars
+unfoldable pub liveness_check : Bool
+unfolding crc32_ieee_fast crc32_table xor_stream_bytes int8_dot_i32 fold_range tabulate_range
+liveness_check =
+  eqb (crc32_ieee_fast crc32_ascii_1_to_9 9) crc32_expected_check
+  && eqb (get_or (xor_stream_bytes xor_demo_ct xor_demo_ks 6) 0 0) 0x52
+  && eqb (int8_dot_i32 int8_demo_w_neg int8_demo_x_neg 2) int8_expected_minus2_u32
+  && eqb (int8_dot_i32 int8_demo_w_pos int8_demo_x_pos 3) int8_expected_plus19

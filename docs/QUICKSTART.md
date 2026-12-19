@@ -39,10 +39,18 @@ rattle-gate new my-packet  --template codec         # record + Option round-trip
 rattle-gate new my-loop    --template loop          # bounded fold_range imperative loop
 ```
 
-Need a **zero-dependency Python 3 `ctypes` / NumPy wrapper** compiled to a native `-O3` `.dylib` / `.so`?
+Need a **zero-dependency Python 3 `ctypes` / NumPy wrapper** or a **zero-toolchain WebAssembly binary + TypeScript ESM + interactive single-file HTML5 playground**?
 
 ```sh
-rattle-gate build --target rust,c,metal,python
+rattle-gate build --target rust,c,metal,python,wasm
+rattle-gate extract . --target wasm --playground --word-bits 32 --prove-word-bounds --out build/app.wasm
+```
+
+Already have handwritten legacy C11 or Rust code and want to find overflow/sign-extension/off-by-one bugs against an AnTT spec—or generate Kani / property / `libFuzzer` harnesses?
+
+```sh
+rattle-gate audit --c-file legacy.c .
+rattle-gate harness --kind kani --out kani_proofs.rs .
 ```
 
 ---

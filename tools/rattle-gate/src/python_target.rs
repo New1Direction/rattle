@@ -15,6 +15,7 @@ use crate::extract::{
     IrEnum, IrModule, IrRecord, IrType, c_opt_struct_name, c_type_name, collect_option_inner_types,
     emit_c_or_metal,
 };
+use crate::harness::{ContractMode, emit_py_contract_stmts};
 
 pub(crate) fn shared_lib_filename(stem: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -48,8 +49,19 @@ pub(crate) fn emit_python_c_shim(
     ir: &IrModule,
     word_bits: u32,
     proved_bounds: Option<(usize, u64)>,
+    contracts: ContractMode,
+    max_input: u64,
+    param_bounds: &BTreeMap<(String, String), u64>,
 ) -> String {
-    let mut c_src = emit_c_or_metal(ir, word_bits, false, proved_bounds);
+    let mut c_src = emit_c_or_metal(
+        ir,
+        word_bits,
+        false,
+        proved_bounds,
+        contracts,
+        max_input,
+        param_bounds,
+    );
     c_src.push_str("\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
     for f in &ir.fns {
         let mut params = Vec::new();
@@ -60,6 +72,11 @@ pub(crate) fn emit_python_c_shim(
                 params.push(format!("rg_word_t {n}_len"));
                 args.push(n.clone());
                 args.push(format!("{n}_len"));
+            } else if *t == IrType::SliceByte {
+                params.push(format!("const uint8_t *{n}"));
+                params.push(format!("rg_word_t {n}_len"));
+                args.push(n.clone());
+                args.push(format!("{n}_len"));
             } else {
                 params.push(format!("{} {n}", c_type_name(t)));
                 args.push(n.clone());
@@ -67,6 +84,18 @@ pub(crate) fn emit_python_c_shim(
         }
         if f.ret == IrType::SliceNat {
             params.push("rg_word_t *_rg_out".to_string());
+            params.push("rg_word_t _rg_out_cap".to_string());
+            args.push("_rg_out".to_string());
+            args.push("_rg_out_cap".to_string());
+            c_src.push_str(&format!(
+                "rg_word_t rg_py_{}({}) {{\n    return {}({});\n}}\n\n",
+                f.name,
+                params.join(", "),
+                f.name,
+                args.join(", ")
+            ));
+        } else if f.ret == IrType::SliceByte {
+            params.push("uint8_t *_rg_out".to_string());
             params.push("rg_word_t _rg_out_cap".to_string());
             args.push("_rg_out".to_string());
             args.push("_rg_out_cap".to_string());
@@ -141,6 +170,7 @@ fn py_ctype_expr(ty: &IrType) -> String {
         IrType::Nat => "Word".to_string(),
         IrType::Bool => "ctypes.c_bool".to_string(),
         IrType::SliceNat => "ctypes.POINTER(Word)".to_string(),
+        IrType::SliceByte => "ctypes.POINTER(ctypes.c_uint8)".to_string(),
         IrType::Enum(_) => "ctypes.c_int".to_string(),
         IrType::Record(r) => r.clone(),
         IrType::Option(inner) => format!("_{}", c_opt_struct_name(inner)),
@@ -152,6 +182,7 @@ fn py_type_hint(ty: &IrType) -> String {
         IrType::Nat => "int".to_string(),
         IrType::Bool => "bool".to_string(),
         IrType::SliceNat => "Sequence[int] | bytes | Any".to_string(),
+        IrType::SliceByte => "bytes | bytearray | memoryview | Sequence[int] | Any".to_string(),
         IrType::Enum(e) => e.clone(),
         IrType::Record(r) => format!("{r} | dict[str, Any]"),
         IrType::Option(inner) => format!("{} | None", py_ret_type_hint(inner)),
@@ -163,6 +194,7 @@ fn py_ret_type_hint(ty: &IrType) -> String {
         IrType::Nat => "int".to_string(),
         IrType::Bool => "bool".to_string(),
         IrType::SliceNat => "list[int] | int".to_string(),
+        IrType::SliceByte => "bytes | int".to_string(),
         IrType::Enum(e) => e.clone(),
         IrType::Record(r) => r.clone(),
         IrType::Option(inner) => format!("{} | None", py_ret_type_hint(inner)),
@@ -174,7 +206,7 @@ fn py_unwrap_ret(expr: &str, ty: &IrType) -> String {
         IrType::Nat => format!("int({expr})"),
         IrType::Bool => format!("bool({expr})"),
         IrType::Enum(e) => format!("{e}(int({expr}))"),
-        IrType::Record(_) | IrType::SliceNat => expr.to_string(),
+        IrType::Record(_) | IrType::SliceNat | IrType::SliceByte => expr.to_string(),
         IrType::Option(inner) => {
             let sub = py_unwrap_ret(&format!("({expr}).value"), inner);
             format!("({sub} if ({expr}).is_some else None)")
@@ -182,11 +214,15 @@ fn py_unwrap_ret(expr: &str, ty: &IrType) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_python_module(
     ir: &IrModule,
     stem: &str,
     word_bits: u32,
     proved_bounds: Option<(usize, u64)>,
+    contracts: ContractMode,
+    max_input: u64,
+    param_bounds: &BTreeMap<(String, String), u64>,
     c_shim: &str,
 ) -> String {
     let mut out = String::new();
@@ -210,7 +246,7 @@ pub(crate) fn emit_python_module(
         ("ctypes.c_uint64", "(\"<u8\", \"=u8\", \"|u8\")")
     };
     out.push_str(&format!(
-        "WORD_BITS: int = {word_bits}\nWORD_MAX: int = (1 << {word_bits}) - 1\nWord = {py_word_ctype}\n_NP_TYPESTRS = {np_typestrs}\n\n"
+        "WORD_BITS: int = {word_bits}\nWORD_MAX: int = (1 << {word_bits}) - 1\nWord = {py_word_ctype}\n_NP_TYPESTRS = {np_typestrs}\n\n\ndef to_signed(v: int) -> int:\n    u = int(v) & WORD_MAX\n    sign_bit = 1 << (WORD_BITS - 1)\n    return u - (1 << WORD_BITS) if (u & sign_bit) else u\n\n"
     ));
 
     // Embed C11 ABI shim as portable fallback if precompiled `lib<stem>.{dylib,so}` is absent
@@ -298,6 +334,89 @@ def _as_out_word_buffer(out: Any) -> tuple[ Any, Any, Any ]:
         return ctypes.cast(out, ctypes.POINTER(Word)), Word(n), out
     raise TypeError(f"`out` must be a 1D contiguous numpy uint{{WORD_BITS}} ndarray or (Word * N) ctypes array")
 
+
+def _as_byte_slice(buf: Any, name: str = "bytes") -> tuple[ Any, Any, Any ]:
+    if isinstance(buf, bytes):
+        n = len(buf)
+        if n == 0:
+            return ctypes.POINTER(ctypes.c_uint8)(), Word(0), buf
+        return ctypes.cast(ctypes.c_char_p(buf), ctypes.POINTER(ctypes.c_uint8)), Word(n), buf
+    if isinstance(buf, bytearray):
+        n = len(buf)
+        if n == 0:
+            return ctypes.POINTER(ctypes.c_uint8)(), Word(0), buf
+        view = (ctypes.c_uint8 * n).from_buffer(buf)
+        return ctypes.cast(view, ctypes.POINTER(ctypes.c_uint8)), Word(n), (buf, view)
+    if isinstance(buf, memoryview):
+        mv = buf if (buf.contiguous and buf.itemsize == 1) else memoryview(buf.tobytes())
+        n = len(mv)
+        if n == 0:
+            return ctypes.POINTER(ctypes.c_uint8)(), Word(0), mv
+        if not mv.readonly:
+            view = (ctypes.c_uint8 * n).from_buffer(mv)
+            return ctypes.cast(view, ctypes.POINTER(ctypes.c_uint8)), Word(n), (mv, view)
+        raw_b = mv.tobytes()
+        return ctypes.cast(ctypes.c_char_p(raw_b), ctypes.POINTER(ctypes.c_uint8)), Word(n), raw_b
+    ca = getattr(buf, "__array_interface__", None)
+    if ca is not None:
+        shape = ca.get("shape", ())
+        if len(shape) == 1 and ca.get("strides") is None and ca.get("typestr") in ("|u1", "<u1", "=u1"):
+            ptr_addr, _ro = ca["data"]
+            n = int(shape[0])
+            if n == 0:
+                return ctypes.POINTER(ctypes.c_uint8)(), Word(0), buf
+            return ctypes.cast(ctypes.c_void_p(ptr_addr), ctypes.POINTER(ctypes.c_uint8)), Word(n), buf
+    if isinstance(buf, ctypes.Array) and getattr(buf, "_type_", None) is ctypes.c_uint8:
+        n = len(buf)
+        if n == 0:
+            return ctypes.POINTER(ctypes.c_uint8)(), Word(0), buf
+        return ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)), Word(n), buf
+    seq = list(buf)
+    n = len(seq)
+    if n == 0:
+        return ctypes.POINTER(ctypes.c_uint8)(), Word(0), None
+    for x in seq:
+        ix = int(x)
+        if ix < 0 or ix > 255:
+            raise ValueError(f"{{name}} element {{ix}} outside byte [0, 255]")
+    arr = (ctypes.c_uint8 * n)(*(int(x) for x in seq))
+    return ctypes.cast(arr, ctypes.POINTER(ctypes.c_uint8)), Word(n), arr
+
+
+def _as_out_byte_buffer(out: Any) -> tuple[ Any, Any, Any ]:
+    if isinstance(out, bytearray):
+        n = len(out)
+        if n == 0:
+            return ctypes.POINTER(ctypes.c_uint8)(), Word(0), out
+        view = (ctypes.c_uint8 * n).from_buffer(out)
+        return ctypes.cast(view, ctypes.POINTER(ctypes.c_uint8)), Word(n), (out, view)
+    if isinstance(out, memoryview):
+        if out.readonly or not out.contiguous or out.itemsize != 1:
+            raise TypeError("output memoryview must be writable, contiguous, and byte-addressed")
+        n = len(out)
+        if n == 0:
+            return ctypes.POINTER(ctypes.c_uint8)(), Word(0), out
+        view = (ctypes.c_uint8 * n).from_buffer(out)
+        return ctypes.cast(view, ctypes.POINTER(ctypes.c_uint8)), Word(n), (out, view)
+    ca = getattr(out, "__array_interface__", None)
+    if ca is not None:
+        shape = ca.get("shape", ())
+        ptr_addr, read_only = ca["data"]
+        if read_only:
+            raise ValueError("output ndarray is read-only")
+        if len(shape) == 1 and ca.get("strides") is None and ca.get("typestr") in ("|u1", "<u1", "=u1"):
+            n = int(shape[0])
+            if n == 0:
+                return ctypes.POINTER(ctypes.c_uint8)(), Word(0), out
+            return ctypes.cast(ctypes.c_void_p(ptr_addr), ctypes.POINTER(ctypes.c_uint8)), Word(n), out
+        raise TypeError("output ndarray must be 1D contiguous uint8")
+    if isinstance(out, ctypes.Array) and getattr(out, "_type_", None) is ctypes.c_uint8:
+        n = len(out)
+        if n == 0:
+            return ctypes.POINTER(ctypes.c_uint8)(), Word(0), out
+        return ctypes.cast(out, ctypes.POINTER(ctypes.c_uint8)), Word(n), out
+    raise TypeError("`out` must be a writable bytearray, memoryview, 1D numpy uint8 ndarray, or (c_uint8 * N) array")
+
 "#
     ));
 
@@ -350,6 +469,9 @@ def _as_out_word_buffer(out: Any) -> tuple[ Any, Any, Any ]:
             if *t == IrType::SliceNat {
                 argtypes.push("ctypes.POINTER(Word)".to_string());
                 argtypes.push("Word".to_string());
+            } else if *t == IrType::SliceByte {
+                argtypes.push("ctypes.POINTER(ctypes.c_uint8)".to_string());
+                argtypes.push("Word".to_string());
             } else {
                 argtypes.push(py_ctype_expr(t));
             }
@@ -357,8 +479,11 @@ def _as_out_word_buffer(out: Any) -> tuple[ Any, Any, Any ]:
         if f.ret == IrType::SliceNat {
             argtypes.push("ctypes.POINTER(Word)".to_string());
             argtypes.push("Word".to_string());
+        } else if f.ret == IrType::SliceByte {
+            argtypes.push("ctypes.POINTER(ctypes.c_uint8)".to_string());
+            argtypes.push("Word".to_string());
         }
-        let restype = if f.ret == IrType::SliceNat {
+        let restype = if f.ret.is_slice() {
             "Word".to_string()
         } else {
             py_ctype_expr(&f.ret)
@@ -374,7 +499,7 @@ def _as_out_word_buffer(out: Any) -> tuple[ Any, Any, Any ]:
         for (n, t) in &f.params {
             py_sig_params.push(format!("{n}: {}", py_type_hint(t)));
         }
-        if f.ret == IrType::SliceNat {
+        if f.ret.is_slice() {
             py_sig_params.push("*".to_string());
             py_sig_params.push("out: Any = None".to_string());
             py_sig_params.push("max_out: int = 4096".to_string());
@@ -415,10 +540,20 @@ def _as_out_word_buffer(out: Any) -> tuple[ Any, Any, Any ]:
                     call_args.push(format!("_p_{n}"));
                     call_args.push(format!("_l_{n}"));
                 }
+                IrType::SliceByte => {
+                    out.push_str(&format!(
+                        "    _p_{n}, _l_{n}, _keep_{n} = _as_byte_slice({n}, \"{n}\")\n"
+                    ));
+                    call_args.push(format!("_p_{n}"));
+                    call_args.push(format!("_l_{n}"));
+                }
                 IrType::Option(_) => {
                     call_args.push(n.clone());
                 }
             }
+        }
+        for cstmt in emit_py_contract_stmts(f, ir, word_bits, contracts, max_input, param_bounds) {
+            out.push_str(&format!("    {cstmt}\n"));
         }
 
         if f.ret == IrType::SliceNat {
@@ -429,6 +564,16 @@ def _as_out_word_buffer(out: Any) -> tuple[ Any, Any, Any ]:
             };
             out.push_str(&format!(
                 "    if out is not None:\n        _optr, _ocap, _okeep = _as_out_word_buffer(out)\n        return int(_LIB.rg_py_{}({prefix}_optr, _ocap))\n    _cap = max(0, int(max_out))\n    _obuf = (Word * max(1, _cap))()\n    _n = int(_LIB.rg_py_{}({prefix}ctypes.cast(_obuf, ctypes.POINTER(Word)), Word(_cap)))\n    if _n > _cap:\n        _obuf = (Word * _n)()\n        _n = int(_LIB.rg_py_{}({prefix}ctypes.cast(_obuf, ctypes.POINTER(Word)), Word(_n)))\n    return [int(_obuf[_i]) for _i in range(_n)]\n",
+                f.name, f.name, f.name
+            ));
+        } else if f.ret == IrType::SliceByte {
+            let prefix = if call_args.is_empty() {
+                String::new()
+            } else {
+                format!("{}, ", call_args.join(", "))
+            };
+            out.push_str(&format!(
+                "    if out is not None:\n        _optr, _ocap, _okeep = _as_out_byte_buffer(out)\n        return int(_LIB.rg_py_{}({prefix}_optr, _ocap))\n    _cap = max(0, int(max_out))\n    _obuf = (ctypes.c_uint8 * max(1, _cap))()\n    _n = int(_LIB.rg_py_{}({prefix}ctypes.cast(_obuf, ctypes.POINTER(ctypes.c_uint8)), Word(_cap)))\n    if _n > _cap:\n        _obuf = (ctypes.c_uint8 * _n)()\n        _n = int(_LIB.rg_py_{}({prefix}ctypes.cast(_obuf, ctypes.POINTER(ctypes.c_uint8)), Word(_n)))\n    return bytes(memoryview(_obuf)[:_n])\n",
                 f.name, f.name, f.name
             ));
         } else {
@@ -465,6 +610,16 @@ pub(crate) fn format_py_sample_arg(
             let (en, vn) = enum_info.unwrap_or(("Enum", "V"));
             format!("_m.{en}.{vn}")
         }
+        IrType::SliceByte => {
+            let vals = slice_vals.unwrap_or(&[]);
+            format!(
+                "bytes([{}])",
+                vals.iter()
+                    .map(|v| (v & 0xFF).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         IrType::SliceNat => {
             let vals = slice_vals.unwrap_or(&[]);
             format!(
@@ -494,7 +649,7 @@ pub(crate) fn wrap_py_to_print(
     rec_map: &BTreeMap<String, IrRecord>,
     _enum_map: &BTreeMap<String, IrEnum>,
 ) -> String {
-    if *ty == IrType::SliceNat {
+    if ty.is_slice() {
         return format!("print(_rg_hash_list({call_expr}))");
     }
     let val = wrap_py_to_int(call_expr, ty, rec_map);
@@ -503,7 +658,7 @@ pub(crate) fn wrap_py_to_print(
 
 fn wrap_py_to_int(expr: &str, ty: &IrType, rec_map: &BTreeMap<String, IrRecord>) -> String {
     match ty {
-        IrType::Nat | IrType::SliceNat => format!("int({expr})"),
+        IrType::Nat | IrType::SliceNat | IrType::SliceByte => format!("int({expr})"),
         IrType::Bool => format!("(1 if ({expr}) else 0)"),
         IrType::Enum(_) => format!("int({expr})"),
         IrType::Record(rname) => {

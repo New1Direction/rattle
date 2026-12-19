@@ -53,16 +53,19 @@ In AnTT, there is **no `by` keyword**—tactics (`refl`, `omega`, `grind`) stand
 
 ## 4. `rattle-gate extract` / `build` Type & Primitive Mapping
 
-| Verified AnTT Type / Op | Safe Rust (`#[forbid(unsafe_code)]`) | Freestanding C11 / C++17 | Apple Metal (`.metal`) | Python 3 `ctypes` (`--target python`) |
+| Verified AnTT Type / Op | Safe Rust (`#[forbid(unsafe_code)]`) | Freestanding C11 / C++17 | Apple Metal (`.metal`) | Python 3 (`--target python`) / Wasm (`--target wasm`) |
 |---|---|---|---|---|
-| `ℕ` (`--word-bits 32\|64`) | `u32` / `u64` (`Word`) | `uint32_t` / `uint64_t` (`rg_word_t`) | `uint` / `ulong` (`rg_word_t`) | `int` (`ctypes.c_uint32` / `c_uint64`) |
-| `Bool` | `bool` | `bool` | `bool` | `bool` |
-| `List ℕ` (read-only input slice) | `&[Word]` (`xs[i]` when proved) | `const rg_word_t *xs, rg_word_t xs_len` | `device const rg_word_t *xs` | `list[int]` / `bytes` / zero-copy NumPy `ndarray` |
-| `List ℕ` (`tabulate_range` output) | `out: &mut [Word] -> Word` (zero-alloc) | `rg_word_t *out, rg_word_t out_cap -> rg_word_t` | **Multi-thread grid** `kernel void <fn>_kernel(..., uint _rg_gid [[thread_position_in_grid]])` | `list[int]` or zero-copy `out=np_arr` |
-| `Option T` | `Option<T>` | `typedef struct { bool is_some; T value; }` | `typedef struct { bool is_some; T value; }` | `T \| None` |
-| `pub record R` | `pub struct R { ... }` | `typedef struct R { ... } R;` | `typedef struct R { ... } R;` | `class R(ctypes.Structure)` (or `dict`) |
-| `pub data E` (C-like enum) | `pub enum E { ... }` | `typedef enum E { ... } E;` | `typedef enum E { ... } E;` | `class E(IntEnum)` |
-| `fold_range` / `ℕ` recursion | `while idx < n { ... }` | `for (rg_word_t idx = 0; idx < n; idx++)` | `for (rg_word_t idx = 0; idx < n; idx++)` | Compiled `-O3` native `.dylib` / `.so` loop |
-| `bit_and (a + b) (2^W - 1)` (ARX) | `a.wrapping_add(b)` (also `wrapping_mul`, `<<`) | `(rg_word_t)(a + b)` (1 instruction) | `(rg_word_t)(a + b)` (1 instruction) | Native `-O3` wrapping instruction |
+| `ℕ` (`--word-bits 32\|64`) | `u32` / `u64` (`Word`) | `uint32_t` / `uint64_t` (`rg_word_t`) | `uint` / `ulong` (`rg_word_t`) | `int` / `number` or `bigint` |
+| `Bool` | `bool` | `bool` | `bool` | `bool` / `boolean` |
+| `List ℕ` (word slice) | `&[Word]` (`xs[i]` when proved) | `const rg_word_t *xs, rg_word_t xs_len` | `device const rg_word_t *xs` | `list[int]` / NumPy `ndarray` / `Uint32Array` |
+| `List ℕ` (`--byte-abi` / `byte_slice`) | `&[u8]` -> `&mut [u8] -> Word` (`BYTE_BOUND <= 255` proved) | `const uint8_t *` -> `uint8_t *` | `device const uchar *` -> `device uchar *` | Zero-copy `bytes` / `memoryview` / `bytearray` / `Uint8Array` |
+| `pub tbl : List ℕ` (0-param ROM) | `pub static TBL: [Word; N]` (`antt nf` verified) | `static const rg_word_t TBL[N]` | `constant rg_word_t TBL[N]` | Native `.rodata` / Wasm static Data section |
+| `sext8_32` / `sext16_32` (signed) | `rg_sext8` (`i8 as i32 as Word`) + `rg_to_signed` | `rg_sext8` (`(int8_t)(uint8_t)`) | `rg_sext8` (`(char)(uchar)`) | `to_signed(w)` / Wasm `i32.extend8_s` + `toSigned(w)` |
+| `List ℕ` (`tabulate_range` output) | `out: &mut [Word] -> Word` (zero-alloc) | `rg_word_t *out, rg_word_t out_cap -> rg_word_t` | **Multi-thread grid** `kernel void <fn>_kernel(..., uint _rg_gid [[thread_position_in_grid]])` | `list[int]` / `out=np_arr` / `Uint32Array` |
+| `Option T` | `Option<T>` | `typedef struct { bool is_some; T value; }` | `typedef struct { bool is_some; T value; }` | `T \| None` / `T \| null` |
+| `pub record R` | `pub struct R { ... }` | `typedef struct R { ... } R;` | `typedef struct R { ... } R;` | `class R(ctypes.Structure)` / TS `interface R` |
+| `pub data E` (C-like enum) | `pub enum E { ... }` | `typedef enum E { ... } E;` | `typedef enum E { ... } E;` | `class E(IntEnum)` / frozen JS enum |
+| `fold_range` / `ℕ` recursion | `while idx < n { ... }` | `for (rg_word_t idx = 0; idx < n; idx++)` | `for (rg_word_t idx = 0; idx < n; idx++)` | `-O3` `.dylib`/`.so` / Wasm `block`+`loop` (`O(1)` stack) |
+| `bit_and (a + b) (2^W - 1)` (ARX) | `a.wrapping_add(b)` (also `wrapping_mul`, `<<`) | `(rg_word_t)(a + b)` (1 instruction) | `(rg_word_t)(a + b)` (1 instruction) | Native `-O3` / Wasm `i32.add` / `i64.add` |
 | `bit_and`, `bit_or`, `bit_xor` | `&`, `\|`, `^` | `&`, `\|`, `^` | `&`, `\|`, `^` | `&`, `\|`, `^` |
 | `a * (2 ^ k)`, `a / (2 ^ k)` | `a << k`, `a >> k` (width & overflow proved) | `a << k`, `a >> k` (UB-free proved) | `a << k`, `a >> k` (UB-free proved) | `a << k`, `a >> k` (UB-free proved) |

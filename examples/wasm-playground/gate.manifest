@@ -1,0 +1,17 @@
+spec_file = src/Spec.antt
+impl_file = src/Impl.antt
+proof_file = src/Proof.antt
+
+theorem = wasm_playground.Proof.crc32_ieee_fast_spec
+theorem = wasm_playground.Proof.xor_stream_bytes_spec
+theorem = wasm_playground.Proof.int8_dot_i32_spec
+
+liveness = src/Proof.antt | liveness_check | true
+
+extract_targets = rust, c, metal, python, wasm
+word_bits = 32
+prove_word_bounds = true
+max_input = 65535
+byte_abi = true
+contracts = enforce
+verify_fuzz = 16

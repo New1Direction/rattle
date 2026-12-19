@@ -1,0 +1,74 @@
+from Prim.Native.Nat use bit_and, bit_xor, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- Structural bounded loop `[0, n)` -> imperative `while`/`for` loop
+unfoldable pub fold_range {ℓ} : {A : Type ℓ} → ℕ → A → (A → ℕ → A) → A
+fold_range zero init step = init
+fold_range (suc k) init step = step (fold_range k init step) k
+
+-- Structural parallel output buffer `[0, n)` -> zero-OOB `&mut [u8]` / Metal GPU grid / Wasm `Uint8Array`
+unfoldable pub tabulate_range : ℕ → (ℕ → ℕ) → List ℕ
+tabulate_range zero f = []
+tabulate_range (suc k) f = tabulate_range k f ++ [ f k ]
+
+-- ============================================================================
+-- 1. 256-Entry Compile-Time Verified ROM Table IEEE 802.3 CRC-32 (`&[u8]`)
+-- ============================================================================
+
+abbrev crc32_bit_step : ℕ → ℕ
+crc32_bit_step c =
+  cond (eqb (bit_and c 1) 1)
+    (bit_xor (c / (2 ^ 1)) 0xEDB88320)
+    (c / (2 ^ 1))
+
+-- Automatically normalized at compile time via `antt nf` into a static 256-entry ROM table
+-- (`static CRC32_TABLE: [Word; 256]`, C11 `static const`, Metal `constant`, Wasm Data segment)
+unfoldable pub crc32_table : List ℕ
+crc32_table =
+  tabulate_range 256 (λ i. fold_range 8 i (λ c _. crc32_bit_step c))
+
+unfoldable pub crc32_ieee_fast : List ℕ → ℕ → ℕ
+crc32_ieee_fast bytes n =
+  let lim = min n (length bytes) in
+  let acc = fold_range lim 0xFFFFFFFF
+    (λ crc i.
+      let b = bit_and (get_or bytes i 0) 0xFF in
+      let idx = bit_and (bit_xor crc b) 0xFF in
+      let t = bit_and (get_or crc32_table idx 0) 0xFFFFFFFF in
+      bit_xor (crc / (2 ^ 8)) t) in
+  bit_xor acc 0xFFFFFFFF
+
+-- ============================================================================
+-- 2. Zero-Copy Byte-Slice Stream XOR (`&[u8], &[u8] -> &mut [u8]`)
+-- ============================================================================
+
+unfoldable pub xor_stream_bytes : List ℕ → List ℕ → ℕ → List ℕ
+xor_stream_bytes pt ks n =
+  let lim = min n (min (length pt) (length ks)) in
+  tabulate_range lim (λ i. bit_xor (get_or pt i 0) (get_or ks i 0))
+
+-- ============================================================================
+-- 3. Signed Two's-Complement INT8 × INT8 -> INT32 Dot Product (`rg_sext8`)
+-- ============================================================================
+
+-- Exact modular two's-complement sign extension `i8 -> i32` (`((b & 0xFF) ^ 0x80) + 0xFFFFFF80 & 0xFFFFFFFF`)
+abbrev sext8_32 : ℕ → ℕ
+sext8_32 b = bit_and ((bit_xor (bit_and b 255) 128) + 4294967168) 0xFFFFFFFF
+
+abbrev wadd32 : ℕ → ℕ → ℕ
+wadd32 a b = bit_and (a + b) 0xFFFFFFFF
+
+abbrev wmul32 : ℕ → ℕ → ℕ
+wmul32 a b = bit_and (a * b) 0xFFFFFFFF
+
+unfoldable pub int8_dot_i32 : List ℕ → List ℕ → ℕ → ℕ
+int8_dot_i32 w x n =
+  let lim = min n (min (length w) (length x)) in
+  fold_range lim 0
+    (λ acc i.
+      let wi = sext8_32 (get_or w i 0) in
+      let xi = sext8_32 (get_or x i 0) in
+      wadd32 acc (wmul32 wi xi))
