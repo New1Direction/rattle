@@ -1,6 +1,7 @@
 -- Formal specification of `met4L` DeepSeek-V2-Lite Metal decode kernels (`kernels/dsv2.metal`,
 -- `src/metal/mn_dsv2_metal.mm`, and `scripts/dsv2_logit_gate.sh`).
-from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
 
 -- 4-bit unsigned Q4 weight tuple packed into one `ushort` (`kernels/dsv2.metal:98-104`).
@@ -30,3 +31,16 @@ ValidMvShape cols rows blk =
 -- Split-KV MLA attention slice parameters (`kernels/dsv2.metal:374-377`).
 abbrev pub ValidMlaSplit : (cached_len splits : ℕ) → Type 0
 ValidMlaSplit cached_len splits = (0 < cached_len) × (0 < splits)
+
+-- MoE grouped GEMM expert histogram aggregates (`kernels/dsv2.metal:583-590`, `mn_dsv2_metal.mm:196-200`).
+unfoldable pub moe_expert_count : List ℕ → ℕ
+moe_expert_count [] = 0
+moe_expert_count (_ ∷ cs) = 1 + moe_expert_count cs
+
+unfoldable pub moe_pair_sum : List ℕ → ℕ
+moe_pair_sum [] = 0
+moe_pair_sum (c ∷ cs) = c + moe_pair_sum cs
+
+unfoldable pub moe_tile_sum : List ℕ → ℕ
+moe_tile_sum [] = 0
+moe_tile_sum (c ∷ cs) = (c + 31) / 32 + moe_tile_sum cs

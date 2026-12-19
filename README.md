@@ -3,16 +3,18 @@
 > [!TIP]
 > **What's new in this fork (`New1Direction/rattle`):**
 > - **One-command native setup (`./install.sh` + [`docker/`](docker/README.md)):** Full Apple Silicon / macOS & Linux support for **AnTT** (`antt` + `antt-core --kernel proved`, Mach-O `LC_UUID` 30–50× declaration cache, and lock-free `--process-memory` OOM guard) plus containerized `linux/amd64` `.rt` support.
-> - **[`rattle-gate`](tools/rattle-gate/src/main.rs) (`check`, `lock` / `--locked`, `oracle`):** Clean-room dual-kernel verifier (`judge` + Aeneas/Lean `proved`), 6-gate specification adversary, cryptographic core-term & theorem-signature pin (`rattle-gate lock` / `check --locked` — **100% (`50/50`) catch rate** on the [LLM Spec-Hacking Benchmark](bench/spec-hacking/README.md) vs `0%` for `antt check` and `20%` for `antt-core --kernel proved`), and hardware differential oracle (`rattle-gate oracle`) against compiled Rust/C++/Metal binaries.
-> - **[Proven Gallery (`gallery/`)](gallery/README.md):** 10 self-contained, zero-axiom, spec-locked verified systems primitives (`varint`, `base64`, `ring-buffer`, `json-number`, `utf8-scalar`, `safe-midpoint-bsearch`, `constant-time-eq`, `token-bucket`, `interval-merge`, `tiled-gpu-index`), each locked via `gate.lock` and passing `antt-core --kernel both` + `rattle-gate check --locked`.
-> - **[Holes Log (`HOLES.md`)](HOLES.md) & [Spec-Hacking Benchmark (`bench/spec-hacking/`)](bench/spec-hacking/README.md):** Writeups and 11 runnable PoCs (`./holes/run_pocs.sh`) covering 4 closed engine/repo holes (`C116`/`E280`, `C93-a`, `C93-b`, `logic/floats`), 4 newly audited upstream AnTT/Rattle holes (`C104` facade `pub use` axiom hiding, zero-warning `(n+1)` tight-arithmetic wildcard capture, upstream `zlib`/`ray_tracer` `WriteZero` infinite loop, and silent theorem narrowing), and the 50-case empirical evaluation.
+> - **[`rattle-gate`](tools/rattle-gate/src/main.rs) (`v0.2.0`: `check`, `lock` / `--locked`, `oracle`, `extract`, `repair-step`):** Clean-room dual-kernel verifier (`judge` + Aeneas/Lean `proved`), 6-gate specification adversary, cryptographic core-term & theorem-signature pin (`rattle-gate lock` / `check --locked` — **100% (`50/50`) catch rate** on the [LLM Spec-Hacking Benchmark](bench/spec-hacking/README.md)), verified code extraction (`rattle-gate extract --target rust|c|metal --verify-fuzz N` with word-width overflow trapping & live Apple M4 Metal GPU differential fuzzing), closed-loop synthesis JSON environment (`rattle-gate repair-step --locked`, **100% (`6/6`) convergence** in [`bench/locked-repair/`](bench/locked-repair/README.md)), hardware differential oracle (`rattle-gate oracle`), and reusable GitHub Action (`uses: New1Direction/rattle@v0.2.0` via [`action.yml`](action.yml)).
+> - **[Proven Gallery (`gallery/`)](gallery/README.md) & [Apple M4 Metal DeepSeek-V2 Showcase (`examples/m4-metal-dsv2-decode/`)](examples/m4-metal-dsv2-decode/README.md):** 10 spec-locked verified systems primitives plus a 12-theorem zero-axiom DeepSeek-V2-Lite Q4/MLA/MoE Metal decode suite whose extracted `.metal` header runs live on Apple M4 (`15.7B` Q4 perplexity `15.284960` batched vs `15.284959` step-1 decode).
+> - **[Holes Log (`HOLES.md`)](HOLES.md) & Benchmarks ([`spec-hacking`](bench/spec-hacking/README.md), [`locked-repair`](bench/locked-repair/README.md)):** Writeups and 11 runnable PoCs (`./holes/run_pocs.sh`) covering 4 closed engine/repo holes (`C116`/`E280`, `C93-a`, `C93-b`, `logic/floats`) and 10 specification/elaborator/contract hole classes (`HOLE-005`..`HOLE-014`).
 >
 > ```sh
 > ./install.sh
 > rattle-gate check --locked gallery/01-varint
+> rattle-gate extract --target metal --verify-fuzz 80 examples/m4-metal-dsv2-decode
 > ./gallery/verify_all.sh
 > ./holes/run_pocs.sh
 > ./bench/spec-hacking/run_eval.sh
+> ./bench/locked-repair/run_eval.sh
 > ```
 
 Upstream notice: Research preview. Not maintained and not accepting contributions.

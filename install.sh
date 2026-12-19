@@ -16,7 +16,7 @@ PREFIX="${RATTLE_PREFIX:-$HOME/.local}"
 SKILLS_DIR="${RATTLE_SKILLS_DIR:-$HOME/.agents/skills}"
 INSTALL_SKILLS=1
 FROM_SOURCE=0
-RELEASE_TAG="${RATTLE_RELEASE_TAG:-v0.1.0}"
+RELEASE_TAG="${RATTLE_RELEASE_TAG:-v0.2.0}"
 CLONE_DIR="${RATTLE_HOME:-$HOME/.local/share/rattle}"
 REPO_SLUG="${RATTLE_REPO_SLUG:-New1Direction/rattle}"
 REPO_URL="${RATTLE_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
@@ -91,34 +91,37 @@ mkdir -p "$PREFIX/bin"
 INSTALLED_PREBUILT=0
 
 if [[ "$FROM_SOURCE" -eq 0 && -n "$TARGET_TRIPLE" ]]; then
-  ASSET="rattle-${RELEASE_TAG}-${TARGET_TRIPLE}.tar.gz"
-  URL="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/${ASSET}"
   TMP_DL="$(mktemp -d)"
-  if curl -fsSL "$URL" -o "$TMP_DL/$ASSET" 2>/dev/null; then
-    echo "==> Downloaded prebuilt release asset: $ASSET"
-    tar -xzf "$TMP_DL/$ASSET" -C "$TMP_DL"
-    UNPACKED="$TMP_DL/rattle-${RELEASE_TAG}-${TARGET_TRIPLE}"
-    if (
-      cd "$UNPACKED"
-      if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum --check SHA256SUMS.txt >/dev/null
+  for TRY_TAG in "$RELEASE_TAG" "v0.1.0"; do
+    ASSET="rattle-${TRY_TAG}-${TARGET_TRIPLE}.tar.gz"
+    URL="https://github.com/${REPO_SLUG}/releases/download/${TRY_TAG}/${ASSET}"
+    if curl -fsSL "$URL" -o "$TMP_DL/$ASSET" 2>/dev/null; then
+      echo "==> Downloaded prebuilt release asset: $ASSET"
+      tar -xzf "$TMP_DL/$ASSET" -C "$TMP_DL"
+      UNPACKED="$TMP_DL/rattle-${TRY_TAG}-${TARGET_TRIPLE}"
+      if (
+        cd "$UNPACKED"
+        if command -v sha256sum >/dev/null 2>&1; then
+          sha256sum --check SHA256SUMS.txt >/dev/null
+        else
+          shasum -a 256 -c SHA256SUMS.txt >/dev/null
+        fi
+      ); then
+        for b in "$UNPACKED/bin/"*; do
+          install -m 755 "$b" "$PREFIX/bin/$(basename "$b")"
+        done
+        if [[ -d "$UNPACKED/lib/rattle" ]]; then
+          mkdir -p "$PREFIX/lib/rattle"
+          cp "$UNPACKED/lib/rattle/"*.rti "$PREFIX/lib/rattle/"
+        fi
+        INSTALLED_PREBUILT=1
+        echo "==> Verified SHA-256 and installed prebuilt binaries ($TRY_TAG) to $PREFIX/bin"
+        break
       else
-        shasum -a 256 -c SHA256SUMS.txt >/dev/null
+        echo "==> Prebuilt checksum mismatch for $TRY_TAG; trying fallback" >&2
       fi
-    ); then
-      for b in "$UNPACKED/bin/"*; do
-        install -m 755 "$b" "$PREFIX/bin/$(basename "$b")"
-      done
-      if [[ -d "$UNPACKED/lib/rattle" ]]; then
-        mkdir -p "$PREFIX/lib/rattle"
-        cp "$UNPACKED/lib/rattle/"*.rti "$PREFIX/lib/rattle/"
-      fi
-      INSTALLED_PREBUILT=1
-      echo "==> Verified SHA-256 and installed prebuilt binaries to $PREFIX/bin"
-    else
-      echo "==> Prebuilt checksum mismatch; falling back to local build" >&2
     fi
-  fi
+  done
   rm -rf "$TMP_DL"
 fi
 

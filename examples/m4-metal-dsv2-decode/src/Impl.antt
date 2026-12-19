@@ -79,6 +79,15 @@ mla_t1 cached_len splits s =
 unfoldable pub gate_known_tol : ℕ → ℕ → ℕ
 gate_known_tol dev_base dev_mvoff = max_nat dev_base dev_mvoff
 
+-- 5. `dsv2_moe_group` per-expert `GT_T = 32` tile count & `mn_dsv2_metal.mm:198` `max_tiles` VRAM bound
+unfoldable pub moe_expert_tiles : ℕ → ℕ
+moe_expert_tiles count = (count + 31) / 32
+
+unfoldable pub moe_max_tiles : ℕ → ℕ → ℕ → ℕ
+moe_max_tiles tokens topk experts =
+    let pairs = tokens * topk in
+    (pairs + 31) / 32 + min_nat experts pairs
+
 -- Combined hardware oracle query evaluated identically by `antt nf` and M4 Metal compute shader:
 -- Returns `[ packed_u16, dot_val, group_id, weight_row, slice_t0, slice_t1 ]`
 unfoldable pub m4_decode_oracle_kernel :

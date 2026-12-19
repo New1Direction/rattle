@@ -1,14 +1,14 @@
 -- Zero-axiom mechanized proofs for `met4L` DeepSeek-V2-Lite Metal decode kernels.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from native.Bool use eqb
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Path use refl, ◌≡◌
 from met4l_dsv2_gate.Impl use
     blocked_weight_row, gate_known_tol, m4_decode_oracle_kernel, max_nat, min_nat, mla_chunk,
-    mla_t0, mla_t1, mv_grid_tgs, mv_out_row, pack_q4_u16, q4_dot4_direct, q4_dot4_factored,
-    q4_dot4_factored_scaled, q4_group_idx, unpack_q4_u16
-from met4l_dsv2_gate.Spec use ActQuad, Q4Quad
+    mla_t0, mla_t1, moe_expert_tiles, moe_max_tiles, mv_grid_tgs, mv_out_row, pack_q4_u16,
+    q4_dot4_direct, q4_dot4_factored, q4_dot4_factored_scaled, q4_group_idx, unpack_q4_u16
+from met4l_dsv2_gate.Spec use ActQuad, Q4Quad, moe_expert_count, moe_pair_sum, moe_tile_sum
 
 -- Theorem 1: 16-bit Q4 nibble pack/unpack is an exact bijection on 4-bit codes (`dsv2.metal:17-20, 98-104`)
 pub q4_u16_roundtrip :
@@ -104,6 +104,46 @@ pub logit_gate_known_tolerance_tight :
       × (cand ≤ dev_mvoff → cand ≤ gate_known_tol dev_base dev_mvoff)
 unfolding gate_known_tol max_nat
 logit_gate_known_tolerance_tight dev_base dev_mvoff cand = (grind, grind, λ h1. grind, λ h2. grind)
+
+-- Theorem 9: `dsv2_moe_group` per-expert `GT_T = 32` tile count (`dsv2.metal:588`) assigns 0 tiles to
+-- unpicked experts and tightly covers picked experts with `< 32` slack.
+pub moe_expert_tiles_exact_and_tight :
+    (c : ℕ)
+    → (moe_expert_tiles 0 ≡ 0)
+      × (0 < c → ((moe_expert_tiles c - 1) * 32 < c) × (c ≤ moe_expert_tiles c * 32))
+unfolding moe_expert_tiles
+moe_expert_tiles_exact_and_tight c = (refl, λ hc. (grind, grind))
+
+-- Inductive helper 1: sum_e ceil(c_e / 32) <= (sum_e c_e) / 32 + E
+moe_tiles_le_quot_plus_experts :
+    (counts : List ℕ) → moe_tile_sum counts ≤ moe_pair_sum counts / 32 + moe_expert_count counts
+unfolding moe_tile_sum moe_pair_sum moe_expert_count
+moe_tiles_le_quot_plus_experts [] = omega
+moe_tiles_le_quot_plus_experts (c ∷ cs) = grind (moe_tiles_le_quot_plus_experts cs)
+
+-- Inductive helper 2: sum_e ceil(c_e / 32) <= sum_e c_e (holds when total pairs < E!)
+moe_tiles_le_total_pairs :
+    (counts : List ℕ) → moe_tile_sum counts ≤ moe_pair_sum counts
+unfolding moe_tile_sum moe_pair_sum
+moe_tiles_le_total_pairs [] = omega
+moe_tiles_le_total_pairs (c ∷ cs) = grind (moe_tiles_le_total_pairs cs)
+
+-- Theorem 10 (MoE Pigeonhole VRAM Safety, `mn_dsv2_metal.mm:196-200, 257`):
+-- For EVERY possible router expert-assignment histogram `counts` of `experts` experts summing to
+-- `tokens * topk` routed pairs, total emitted tiles `tiles_n[0]` NEVER exceeds `moe_max_tiles`,
+-- guaranteeing `g->gtiles` (`3 * max_tiles * sizeof(uint32_t)`) cannot overflow VRAM on Apple M4!
+pub moe_pigeonhole_vram_safe :
+    (counts : List ℕ) (tokens topk experts : ℕ)
+    → moe_expert_count counts ≡ experts
+    → moe_pair_sum counts ≡ tokens * topk
+    → (moe_tile_sum counts ≤ moe_max_tiles tokens topk experts)
+      × (moe_max_tiles tokens topk experts ≤ (tokens * topk + 31) / 32 + experts)
+      × (moe_max_tiles tokens topk experts ≤ (tokens * topk + 31) / 32 + tokens * topk)
+unfolding moe_max_tiles min_nat
+moe_pigeonhole_vram_safe counts tokens topk experts hexp hpairs =
+    let h1 = moe_tiles_le_quot_plus_experts counts in
+    let h2 = moe_tiles_le_total_pairs counts in
+    (grind, grind, grind)
 
 abbrev list_eq : List ℕ → List ℕ → Bool
 list_eq [] [] = true

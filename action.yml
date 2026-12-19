@@ -1,0 +1,67 @@
+name: "Rattle Gate: Dual-Kernel & Locked-Spec Verifier"
+description: "Verify AnTT / Rattle projects with both judge & Aeneas/Lean-proved kernels, cryptographic spec locks, adversary mutants, and code extraction."
+inputs:
+  target:
+    description: "Path to AnTT/Rattle project directory (or space-separated <SPEC.antt> <IMPL>)"
+    required: true
+  locked:
+    description: "Enforce cryptographic `gate.lock` verification (`--locked`)"
+    required: false
+    default: "true"
+  extract-target:
+    description: "Optional code extraction target (`rust`, `c`, or `metal`)"
+    required: false
+    default: ""
+  extract-out:
+    description: "Optional output file path for `rattle-gate extract`"
+    required: false
+    default: ""
+  verify-fuzz:
+    description: "Number of differential `antt nf` vs compiled native fuzz vectors per extracted function"
+    required: false
+    default: "50"
+  release-tag:
+    description: "Prebuilt toolchain release tag to install"
+    required: false
+    default: "v0.2.0"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install AnTT, antt-core (proved kernel), and rattle-gate
+      shell: bash
+      run: |
+        set -euo pipefail
+        export RATTLE_RELEASE_TAG="${{ inputs.release-tag }}"
+        "${{ github.action_path }}/install.sh" --no-skills
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+    - name: Run rattle-gate verification
+      shell: bash
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        rattle-gate doctor
+        LOCK_FLAG=()
+        if [[ "${{ inputs.locked }}" == "true" ]]; then
+          LOCK_FLAG=(--locked)
+        fi
+        # shellcheck disable=SC2086
+        rattle-gate check "${LOCK_FLAG[@]}" ${{ inputs.target }}
+
+    - name: Extract and fuzz-verify target code (optional)
+      if: ${{ inputs.extract-target != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        OUT_ARGS=()
+        if [[ -n "${{ inputs.extract-out }}" ]]; then
+          OUT_ARGS=(--out "${{ inputs.extract-out }}")
+        fi
+        rattle-gate extract \
+          --skip-check \
+          --target "${{ inputs.extract-target }}" \
+          --verify-fuzz "${{ inputs.verify-fuzz }}" \
+          "${OUT_ARGS[@]}" \
+          "${{ inputs.target }}"

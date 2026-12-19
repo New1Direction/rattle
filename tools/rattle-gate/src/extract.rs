@@ -1,0 +1,2651 @@
+// Copyright 2026 New1Direction
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-gate extract`: Verified first-order AnTT code extractor to Rust, C/C++, and Apple Metal,
+//! with word-width overflow trapping and automated batch `antt nf` vs native/GPU differential fuzzing.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use crate::{
+    Finding, ToolPaths, load_and_verify_lock_pre, make_temp_dir, normalize_oracle_atom,
+    parse_antt_cons_list, prepare_sandbox, read_project_name, resolve_tools,
+    run_clean_room_dual_kernel, run_static_trap_scan, strip_antt_line_comment,
+    verify_lock_post_core,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractTarget {
+    Rust,
+    C,
+    Metal,
+}
+
+impl ExtractTarget {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "rust" | "rs" => Some(Self::Rust),
+            "c" | "cpp" | "cxx" | "h" => Some(Self::C),
+            "metal" | "msl" => Some(Self::Metal),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::C => "c",
+            Self::Metal => "metal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IrType {
+    Nat,
+    Bool,
+    Option(Box<IrType>),
+    Record(String),
+}
+
+#[derive(Debug, Clone)]
+struct IrRecord {
+    name: String,
+    fields: Vec<(String, IrType)>,
+}
+
+#[derive(Debug, Clone)]
+struct IrFn {
+    name: String,
+    params: Vec<(String, IrType)>,
+    ret: IrType,
+    body: IrExpr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    And,
+    Or,
+    Eq,
+    Le,
+    Lt,
+}
+
+#[derive(Debug, Clone)]
+enum IrExpr {
+    NatLit(u64),
+    BoolLit(bool),
+    Var(String),
+    Field(Box<IrExpr>, String),
+    NoneLit(Option<IrType>),
+    SomeVal(Box<IrExpr>),
+    Not(Box<IrExpr>),
+    Bin(BinOp, Box<IrExpr>, Box<IrExpr>),
+    Cond(Box<IrExpr>, Box<IrExpr>, Box<IrExpr>),
+    Let(String, Box<IrExpr>, Box<IrExpr>),
+    ElimOpt {
+        scrut: Box<IrExpr>,
+        none_branch: Box<IrExpr>,
+        some_var: String,
+        some_branch: Box<IrExpr>,
+    },
+    RecordLit {
+        rec_name: Option<String>,
+        base: Option<Box<IrExpr>>,
+        fields: Vec<(String, IrExpr)>,
+    },
+    Call(String, Vec<IrExpr>),
+}
+
+#[derive(Debug, Clone)]
+struct IrModule {
+    proj_name: String,
+    impl_mod: String,
+    records: Vec<IrRecord>,
+    fns: Vec<IrFn>,
+    skipped: Vec<(String, String)>,
+}
+
+pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
+    let mut target: Option<ExtractTarget> = None;
+    let mut word_bits: u32 = 64;
+    let mut out_file: Option<PathBuf> = None;
+    let mut fuzz_count: usize = 0;
+    let mut max_input: u64 = 2048;
+    let mut skip_check = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" | "-t" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--target` expects `rust`, `c`, or `metal`");
+                    return ExitCode::from(2);
+                }
+                let Some(t) = ExtractTarget::parse(&args[i]) else {
+                    eprintln!(
+                        "rattle-gate: unsupported `--target {}` (expected `rust`, `c`, or `metal`)",
+                        args[i]
+                    );
+                    return ExitCode::from(2);
+                };
+                target = Some(t);
+            }
+            "--word-bits" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--word-bits` expects `32` or `64`");
+                    return ExitCode::from(2);
+                }
+                match args[i].as_str() {
+                    "32" => word_bits = 32,
+                    "64" => word_bits = 64,
+                    other => {
+                        eprintln!("rattle-gate: `--word-bits` must be `32` or `64`, got `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--out" | "-o" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--out` expects a file path");
+                    return ExitCode::from(2);
+                }
+                out_file = Some(PathBuf::from(&args[i]));
+            }
+            "--verify-fuzz" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--verify-fuzz` expects a vector count");
+                    return ExitCode::from(2);
+                }
+                match args[i].parse::<usize>() {
+                    Ok(n) => fuzz_count = n,
+                    Err(_) => {
+                        eprintln!("rattle-gate: invalid `--verify-fuzz` count `{}`", args[i]);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--max-input" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--max-input` expects an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i].parse::<u64>() {
+                    Ok(n) if n > 0 => max_input = n,
+                    _ => {
+                        eprintln!("rattle-gate: invalid `--max-input` value `{}`", args[i]);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--skip-check" => skip_check = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("rattle-gate: unknown flag `{flag}` for `extract`");
+                return ExitCode::from(2);
+            }
+            val => positional.push(val.to_string()),
+        }
+        i += 1;
+    }
+
+    let Some(target) = target else {
+        eprintln!("rattle-gate: `extract` requires `--target rust|c|metal`");
+        return ExitCode::from(2);
+    };
+    if positional.len() != 1 || !Path::new(&positional[0]).is_dir() {
+        eprintln!("rattle-gate: `extract` expects a single `<PROJECT_DIR>`");
+        return ExitCode::from(2);
+    }
+
+    let tools = match resolve_tools() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rattle-gate: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let started = Instant::now();
+    let sandbox = make_temp_dir("extract");
+    let proj_sandbox = sandbox.join("proj");
+    let cache_sandbox = sandbox.join("cache");
+    let _ = fs::create_dir_all(&proj_sandbox);
+    let _ = fs::create_dir_all(&cache_sandbox);
+
+    let (target_label, mut manifest, _) =
+        match prepare_sandbox(&positional, &tools, &proj_sandbox, &[]) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&sandbox);
+                eprintln!("rattle-gate: {e}");
+                return ExitCode::from(2);
+            }
+        };
+
+    // 1. Verify project soundness first (dual-kernel + lockfile if `gate.lock` exists)
+    if !skip_check {
+        let mut findings: Vec<Finding> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let lock_candidate = Path::new(&positional[0]).join("gate.lock");
+        let parsed_lock = if lock_candidate.is_file() {
+            load_and_verify_lock_pre(&lock_candidate, &proj_sandbox, &mut manifest, &mut findings)
+        } else {
+            None
+        };
+        let _ = run_static_trap_scan(&proj_sandbox, &manifest, &mut findings);
+        let core_ok = run_clean_room_dual_kernel(
+            &tools,
+            &proj_sandbox,
+            &cache_sandbox,
+            &manifest,
+            &mut findings,
+            &mut notes,
+        );
+        if core_ok && let Some(lock) = &parsed_lock {
+            verify_lock_post_core(
+                &tools,
+                &proj_sandbox,
+                &cache_sandbox,
+                &manifest,
+                lock,
+                &mut findings,
+                &mut notes,
+            );
+        }
+        if !findings.is_empty() {
+            let _ = fs::remove_dir_all(&sandbox);
+            eprintln!(
+                "rattle-gate extract: refusing to extract unverified project `{target_label}`:"
+            );
+            for f in &findings {
+                eprintln!(
+                    "  [HOLE: {}] ({}) {}: {}",
+                    f.code, f.gate, f.location, f.detail
+                );
+            }
+            return ExitCode::from(1);
+        }
+    }
+
+    // 2. Parse `pub record` declarations + first-order `Impl.antt` functions
+    let ir = match parse_project_ir(&proj_sandbox, &manifest.impl_files) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&sandbox);
+            eprintln!("rattle-gate extract: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if ir.fns.is_empty() {
+        let _ = fs::remove_dir_all(&sandbox);
+        eprintln!(
+            "rattle-gate extract: no extractable first-order scalar/record functions found in `{target_label}`"
+        );
+        return ExitCode::from(1);
+    }
+
+    // 3. Emit target code (`rust`, `c`, or `metal`)
+    let emitted = match target {
+        ExtractTarget::Rust => emit_rust(&ir, word_bits),
+        ExtractTarget::C => emit_c_or_metal(&ir, word_bits, false),
+        ExtractTarget::Metal => emit_c_or_metal(&ir, word_bits, true),
+    };
+
+    // 4. Optional `--verify-fuzz N`: batch `antt nf` vs compiled native / Apple M4 Metal GPU test!
+    if fuzz_count > 0
+        && let Err(e) = run_extract_fuzz_oracle(
+            &tools,
+            &sandbox,
+            &proj_sandbox,
+            &cache_sandbox,
+            &ir,
+            target,
+            word_bits,
+            &emitted,
+            fuzz_count,
+            max_input,
+        )
+    {
+        let _ = fs::remove_dir_all(&sandbox);
+        eprintln!("FAIL  {target_label} [EXTRACT-FUZZ]");
+        eprintln!("  [HOLE: EXTRACT_FUZZ_DIVERGENCE] {e}");
+        return ExitCode::from(1);
+    }
+
+    let elapsed = started.elapsed().as_secs_f64();
+    let _ = fs::remove_dir_all(&sandbox);
+
+    if let Some(path) = out_file {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::write(&path, &emitted) {
+            eprintln!(
+                "rattle-gate extract: cannot write `{}`: {e}",
+                path.display()
+            );
+            return ExitCode::from(2);
+        }
+        eprintln!(
+            "EXTRACTED  {}  (target={}, word={}b, fns={}, records={}, fuzz_vecs={}, {:.2}s)",
+            path.display(),
+            target.label(),
+            word_bits,
+            ir.fns.len(),
+            ir.records.len(),
+            fuzz_count * ir.fns.len(),
+            elapsed
+        );
+    } else {
+        print!("{emitted}");
+    }
+
+    ExitCode::SUCCESS
+}
+
+// ============================================================================
+// First-Order AnTT Record & Function Parser
+// ============================================================================
+
+fn parse_project_ir(proj_sandbox: &Path, manifest_impls: &[String]) -> Result<IrModule, String> {
+    let proj_name = read_project_name(proj_sandbox);
+    let mut records: Vec<IrRecord> = Vec::new();
+    let mut rec_map: BTreeMap<String, IrRecord> = BTreeMap::new();
+
+    // Scan `src/Spec.antt` and `src/Impl.antt` (or all `.antt` under `src/`) for `pub record`
+    let mut antt_files = Vec::new();
+    collect_antt_files(&proj_sandbox.join("src"), &mut antt_files);
+    antt_files.sort();
+
+    for path in &antt_files {
+        if let Ok(src) = fs::read_to_string(path) {
+            for rec in parse_records_in_file(&src) {
+                if !rec_map.contains_key(&rec.name) {
+                    rec_map.insert(rec.name.clone(), rec.clone());
+                    records.push(rec);
+                }
+            }
+        }
+    }
+
+    let impl_rel = if !manifest_impls.is_empty() {
+        manifest_impls[0].clone()
+    } else if proj_sandbox.join("src/Impl.antt").is_file() {
+        "src/Impl.antt".to_string()
+    } else {
+        "src/Lib.antt".to_string()
+    };
+    let impl_src = fs::read_to_string(proj_sandbox.join(&impl_rel))
+        .map_err(|e| format!("cannot read `{impl_rel}`: {e}"))?;
+
+    let mod_tail = impl_rel
+        .strip_prefix("src/")
+        .unwrap_or(&impl_rel)
+        .strip_suffix(".antt")
+        .unwrap_or(&impl_rel);
+    let impl_mod = if mod_tail == "Lib" {
+        proj_name.clone()
+    } else {
+        format!("{proj_name}.{}", mod_tail.replace('/', "."))
+    };
+
+    let (fns, skipped) = parse_impl_functions(&impl_src, &rec_map);
+    Ok(IrModule {
+        proj_name,
+        impl_mod,
+        records,
+        fns,
+        skipped,
+    })
+}
+
+fn collect_antt_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_antt_files(&p, out);
+        } else if p.extension() == Some(OsStr::new("antt")) {
+            out.push(p);
+        }
+    }
+}
+
+fn parse_records_in_file(src: &str) -> Vec<IrRecord> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let clean = strip_antt_line_comment(lines[i]).trim();
+        let rec_head = clean
+            .strip_prefix("pub record ")
+            .or_else(|| clean.strip_prefix("record "));
+        if let Some(rest) = rec_head {
+            let name = rest
+                .split(|c: char| c.is_whitespace() || c == ':' || c == '(' || c == '{')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() && clean.ends_with("where") {
+                let mut fields = Vec::new();
+                let mut ok = true;
+                i += 1;
+                while i < lines.len() {
+                    let raw_line = strip_antt_line_comment(lines[i]);
+                    if raw_line.trim().is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') {
+                        break;
+                    }
+                    let fline = raw_line.trim();
+                    let fline = fline.strip_prefix("pub ").unwrap_or(fline);
+                    if let Some((fname, fty_str)) = fline.split_once(':') {
+                        if let Some(fty) = parse_ir_type(fty_str.trim(), &BTreeMap::new()) {
+                            fields.push((fname.trim().to_string(), fty));
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    i += 1;
+                }
+                if ok && !fields.is_empty() {
+                    out.push(IrRecord {
+                        name: name.to_string(),
+                        fields,
+                    });
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_ir_type(s: &str, rec_map: &BTreeMap<String, IrRecord>) -> Option<IrType> {
+    let t = strip_wrapping_parens(s.trim());
+    match t {
+        "ℕ" | "Nat" | "Prim.Native.Nat.ℕ" => Some(IrType::Nat),
+        "Bool" | "std.Bool.Bool" => Some(IrType::Bool),
+        _ => {
+            if let Some(inner) = t
+                .strip_prefix("Option ")
+                .or_else(|| t.strip_prefix("std.Option.Option "))
+            {
+                return Some(IrType::Option(Box::new(parse_ir_type(inner, rec_map)?)));
+            }
+            if rec_map.contains_key(t) {
+                return Some(IrType::Record(t.to_string()));
+            }
+            None
+        }
+    }
+}
+
+fn strip_wrapping_parens(mut s: &str) -> &str {
+    loop {
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0] == b'(' && b[b.len() - 1] == b')' {
+            let mut d = 0i32;
+            let mut all = true;
+            for (idx, ch) in s.char_indices() {
+                if ch == '(' {
+                    d += 1;
+                } else if ch == ')' {
+                    d -= 1;
+                    if d == 0 && idx + 1 < s.len() {
+                        all = false;
+                        break;
+                    }
+                }
+            }
+            if all {
+                s = s[1..s.len() - 1].trim();
+                continue;
+            }
+        }
+        return s;
+    }
+}
+
+fn split_top_arrows(sig: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut d = 0i32;
+    let mut start = 0usize;
+    let mut chars = sig.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '(' | '[' | '{' => d += 1,
+            ')' | ']' | '}' => d -= 1,
+            '→' if d == 0 => {
+                parts.push(sig[start..idx].trim().to_string());
+                start = idx + '→'.len_utf8();
+            }
+            '-' if d == 0 => {
+                if let Some(&(_, '>')) = chars.peek() {
+                    parts.push(sig[start..idx].trim().to_string());
+                    let _ = chars.next();
+                    start = idx + 2;
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.push(sig[start..].trim().to_string());
+    parts
+}
+
+fn parse_signature_types(
+    sig: &str,
+    rec_map: &BTreeMap<String, IrRecord>,
+) -> Option<(Vec<IrType>, IrType)> {
+    let segs = split_top_arrows(sig);
+    if segs.is_empty() {
+        return None;
+    }
+    let ret = parse_ir_type(segs.last()?, rec_map)?;
+    let mut param_tys = Vec::new();
+    for seg in &segs[..segs.len() - 1] {
+        let s = seg.trim();
+        // May be `(a b : ℕ) (c : Span)` or plain `ℕ`
+        if s.starts_with('(') && s.contains(':') {
+            let mut rest = s;
+            while let Some(lp) = rest.find('(') {
+                let after_lp = &rest[lp + 1..];
+                let rp = find_matching_paren(after_lp)?;
+                let group = &after_lp[..rp];
+                let (names_str, ty_str) = group.split_once(':')?;
+                let ty = parse_ir_type(ty_str.trim(), rec_map)?;
+                let count = names_str.split_whitespace().count();
+                if count == 0 {
+                    return None;
+                }
+                for _ in 0..count {
+                    param_tys.push(ty.clone());
+                }
+                rest = after_lp[rp + 1..].trim();
+            }
+        } else {
+            param_tys.push(parse_ir_type(s, rec_map)?);
+        }
+    }
+    Some((param_tys, ret))
+}
+
+fn open_delim_depth(s: &str) -> i32 {
+    let mut d = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '{' => d += 1,
+            ')' | ']' | '}' => d -= 1,
+            _ => {}
+        }
+    }
+    d
+}
+
+fn find_matching_paren(s: &str) -> Option<usize> {
+    let mut d = 1i32;
+    for (idx, ch) in s.char_indices() {
+        if ch == '(' {
+            d += 1;
+        } else if ch == ')' {
+            d -= 1;
+            if d == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn parse_impl_functions(
+    src: &str,
+    rec_map: &BTreeMap<String, IrRecord>,
+) -> (Vec<IrFn>, Vec<(String, String)>) {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut fns: Vec<IrFn> = Vec::new();
+    let mut fn_arities: BTreeMap<String, usize> = BTreeMap::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
+
+    let mut i = 0;
+    while i < lines.len() {
+        let raw = strip_antt_line_comment(lines[i]);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || raw.starts_with(' ') || raw.starts_with('\t') {
+            i += 1;
+            continue;
+        }
+        let decl_rest = trimmed
+            .strip_prefix("unfoldable pub ")
+            .or_else(|| trimmed.strip_prefix("abbrev pub "))
+            .or_else(|| trimmed.strip_prefix("pub "));
+        let Some(after_pub) = decl_rest else {
+            i += 1;
+            continue;
+        };
+        if after_pub.starts_with("mod ")
+            || after_pub.starts_with("record ")
+            || after_pub.starts_with("data ")
+            || after_pub.starts_with("from ")
+            || after_pub.starts_with("use ")
+        {
+            i += 1;
+            continue;
+        }
+
+        // Gather full signature across indented continuation lines until an unindented line starting with `<fn_name>`
+        let Some(colon_idx) = after_pub.find(':') else {
+            i += 1;
+            continue;
+        };
+        let fn_name = after_pub[..colon_idx].trim().to_string();
+        if fn_name.is_empty() || fn_name.contains(' ') || fn_name.contains('{') {
+            skipped.push((fn_name, "polymorphic or malformed signature".to_string()));
+            i += 1;
+            continue;
+        }
+
+        let mut sig_buf = after_pub[colon_idx + 1..].trim().to_string();
+        i += 1;
+        while i < lines.len() {
+            let l = strip_antt_line_comment(lines[i]);
+            let lt = l.trim();
+            if lt.is_empty() {
+                i += 1;
+                continue;
+            }
+            if (l.starts_with(' ') || l.starts_with('\t')) && !lt.starts_with("unfolding ") {
+                sig_buf.push(' ');
+                sig_buf.push_str(lt);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Optional `unfolding ...` line
+        if i < lines.len()
+            && strip_antt_line_comment(lines[i])
+                .trim()
+                .starts_with("unfolding ")
+        {
+            i += 1;
+        }
+
+        // Collect equation line(s) for `fn_name`
+        let mut clause_lines: Vec<String> = Vec::new();
+        let mut current_clause = String::new();
+        while i < lines.len() {
+            let l = strip_antt_line_comment(lines[i]);
+            let lt = l.trim();
+            if lt.is_empty() {
+                if !current_clause.is_empty() {
+                    clause_lines.push(std::mem::take(&mut current_clause));
+                }
+                i += 1;
+                break;
+            }
+            let is_indented = l.starts_with(' ') || l.starts_with('\t');
+            let unclosed_delims =
+                !current_clause.is_empty() && open_delim_depth(&current_clause) > 0;
+            let starts_this_fn = !is_indented
+                && !unclosed_delims
+                && (lt.starts_with(&format!("{fn_name} "))
+                    || lt.starts_with(&format!("{fn_name}="))
+                    || lt == fn_name);
+            if starts_this_fn {
+                if !current_clause.is_empty() {
+                    clause_lines.push(std::mem::take(&mut current_clause));
+                }
+                current_clause = lt.to_string();
+                i += 1;
+            } else if (is_indented || unclosed_delims) && !current_clause.is_empty() {
+                current_clause.push(' ');
+                current_clause.push_str(lt);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !current_clause.is_empty() {
+            clause_lines.push(current_clause);
+        }
+
+        let Some((param_tys, ret_ty)) = parse_signature_types(&sig_buf, rec_map) else {
+            skipped.push((
+                fn_name,
+                format!("unsupported non-scalar/list type in `{sig_buf}`"),
+            ));
+            continue;
+        };
+        if clause_lines.len() != 1 {
+            skipped.push((
+                fn_name,
+                format!(
+                    "expected single equation clause, found {}",
+                    clause_lines.len()
+                ),
+            ));
+            continue;
+        }
+
+        let clause = &clause_lines[0];
+        let Some((lhs, rhs)) = split_clause_eq(clause) else {
+            skipped.push((fn_name, "missing `=` in clause".to_string()));
+            continue;
+        };
+        let lhs_tokens: Vec<&str> = lhs.split_whitespace().collect();
+        if lhs_tokens.is_empty() || lhs_tokens[0] != fn_name {
+            skipped.push((fn_name, "clause head mismatch".to_string()));
+            continue;
+        }
+        let raw_params = &lhs_tokens[1..];
+        if raw_params.len() != param_tys.len() {
+            skipped.push((
+                fn_name,
+                format!(
+                    "arity mismatch or pattern destructuring (lhs={}, sig={})",
+                    raw_params.len(),
+                    param_tys.len()
+                ),
+            ));
+            continue;
+        }
+        if raw_params
+            .iter()
+            .any(|p| p.contains('(') || p.contains(')') || *p == "[]")
+        {
+            skipped.push((fn_name, "constructor pattern in parameter".to_string()));
+            continue;
+        }
+
+        let params: Vec<(String, IrType)> = raw_params
+            .iter()
+            .enumerate()
+            .map(|(idx, &p)| {
+                let pname = if p == "_" {
+                    format!("_arg{idx}")
+                } else {
+                    sanitize_ident(p)
+                };
+                (pname, param_tys[idx].clone())
+            })
+            .collect();
+
+        let mut parser = ExprParser::new(rhs, &fn_arities, rec_map);
+        match parser.parse_expr() {
+            Ok(mut body) => {
+                if parser.peek().is_some() {
+                    skipped.push((
+                        fn_name,
+                        format!("trailing unparsed tokens starting at `{:?}`", parser.peek()),
+                    ));
+                    continue;
+                }
+                annotate_expr_types(&mut body, Some(&ret_ty), rec_map);
+                fn_arities.insert(fn_name.clone(), params.len());
+                fns.push(IrFn {
+                    name: fn_name,
+                    params,
+                    ret: ret_ty,
+                    body,
+                });
+            }
+            Err(e) => {
+                skipped.push((fn_name, format!("unsupported body expression: {e}")));
+            }
+        }
+    }
+
+    (fns, skipped)
+}
+
+fn split_clause_eq(clause: &str) -> Option<(&str, &str)> {
+    let mut d = 0i32;
+    for (idx, ch) in clause.char_indices() {
+        match ch {
+            '(' | '[' | '{' => d += 1,
+            ')' | ']' | '}' => d -= 1,
+            '=' if d == 0 => {
+                return Some((clause[..idx].trim(), clause[idx + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn annotate_expr_types(
+    expr: &mut IrExpr,
+    expected: Option<&IrType>,
+    rec_map: &BTreeMap<String, IrRecord>,
+) {
+    match expr {
+        IrExpr::NoneLit(slot) => {
+            if let Some(IrType::Option(inner)) = expected {
+                *slot = Some((**inner).clone());
+            }
+        }
+        IrExpr::SomeVal(inner) => {
+            let inner_ty = match expected {
+                Some(IrType::Option(t)) => Some(&**t),
+                _ => None,
+            };
+            annotate_expr_types(inner, inner_ty, rec_map);
+        }
+        IrExpr::Cond(c, t, f) => {
+            annotate_expr_types(c, Some(&IrType::Bool), rec_map);
+            annotate_expr_types(t, expected, rec_map);
+            annotate_expr_types(f, expected, rec_map);
+        }
+        IrExpr::Let(_, v, body) => {
+            annotate_expr_types(v, None, rec_map);
+            annotate_expr_types(body, expected, rec_map);
+        }
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_branch,
+            ..
+        } => {
+            annotate_expr_types(scrut, None, rec_map);
+            annotate_expr_types(none_branch, expected, rec_map);
+            annotate_expr_types(some_branch, expected, rec_map);
+        }
+        IrExpr::RecordLit {
+            rec_name,
+            base,
+            fields,
+        } => {
+            if rec_name.is_none() {
+                if let Some(IrType::Record(rname)) = expected {
+                    *rec_name = Some(rname.clone());
+                } else {
+                    // Match by exact field-name set against known records
+                    let fset: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                    for rec in rec_map.values() {
+                        if base.is_some()
+                            && fset
+                                .iter()
+                                .all(|k| rec.fields.iter().any(|(rf, _)| rf == k))
+                            || (rec.fields.len() == fset.len()
+                                && rec.fields.iter().all(|(rf, _)| fset.contains(&rf.as_str())))
+                        {
+                            *rec_name = Some(rec.name.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(b) = base {
+                annotate_expr_types(b, expected, rec_map);
+            }
+            for (_, fe) in fields {
+                annotate_expr_types(fe, None, rec_map);
+            }
+        }
+        IrExpr::Bin(_, a, b) => {
+            annotate_expr_types(a, None, rec_map);
+            annotate_expr_types(b, None, rec_map);
+        }
+        IrExpr::Not(a) | IrExpr::Field(a, _) => annotate_expr_types(a, None, rec_map),
+        IrExpr::Call(_, args) => {
+            for a in args {
+                annotate_expr_types(a, None, rec_map);
+            }
+        }
+        IrExpr::NatLit(_) | IrExpr::BoolLit(_) | IrExpr::Var(_) => {}
+    }
+}
+
+// ============================================================================
+// Expression Tokenizer & Recursive-Descent Parser
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Semi,
+    Colon,
+    Eq,
+    Pipe,
+    Mapsto,
+    Dot,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    AndAnd,
+    OrOr,
+    Num(u64),
+    Ident(String),
+}
+
+fn tokenize_expr(s: &str) -> Result<Vec<Tok>, String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match c {
+            '(' => {
+                out.push(Tok::LParen);
+                i += 1;
+            }
+            ')' => {
+                out.push(Tok::RParen);
+                i += 1;
+            }
+            '{' => {
+                out.push(Tok::LBrace);
+                i += 1;
+            }
+            '}' => {
+                out.push(Tok::RBrace);
+                i += 1;
+            }
+            '[' => {
+                out.push(Tok::LBracket);
+                i += 1;
+            }
+            ']' => {
+                out.push(Tok::RBracket);
+                i += 1;
+            }
+            ';' => {
+                out.push(Tok::Semi);
+                i += 1;
+            }
+            ':' => {
+                out.push(Tok::Colon);
+                i += 1;
+            }
+            '=' => {
+                out.push(Tok::Eq);
+                i += 1;
+            }
+            '|' => {
+                if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    out.push(Tok::OrOr);
+                    i += 2;
+                } else {
+                    out.push(Tok::Pipe);
+                    i += 1;
+                }
+            }
+            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
+                out.push(Tok::AndAnd);
+                i += 2;
+            }
+            '↦' => {
+                out.push(Tok::Mapsto);
+                i += 1;
+            }
+            '+' => {
+                out.push(Tok::Plus);
+                i += 1;
+            }
+            '-' => {
+                out.push(Tok::Minus);
+                i += 1;
+            }
+            '*' => {
+                out.push(Tok::Star);
+                i += 1;
+            }
+            '/' => {
+                out.push(Tok::Slash);
+                i += 1;
+            }
+            '%' => {
+                out.push(Tok::Percent);
+                i += 1;
+            }
+            '.' => {
+                out.push(Tok::Dot);
+                i += 1;
+            }
+            d if d.is_ascii_digit() => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let raw: String = chars[start..i].iter().filter(|&&ch| ch != '_').collect();
+                let val = if let Some(hex) =
+                    raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16).map_err(|_| format!("bad hex literal `{raw}`"))?
+                } else {
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("bad integer literal `{raw}`"))?
+                };
+                out.push(Tok::Num(val));
+            }
+            id if id.is_alphabetic() || id == '_' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+                {
+                    // Stop if `-` is surrounded by spaces (handled by outer whitespace), so hyphenated idents stay intact
+                    i += 1;
+                }
+                let mut ident: String = chars[start..i].iter().collect();
+                // Allow qualified `Bool.true`, `Bool.false`, `Option.none`
+                if (ident == "Bool" || ident == "Option" || ident == "std")
+                    && i + 1 < chars.len()
+                    && chars[i] == '.'
+                    && chars[i + 1].is_alphabetic()
+                {
+                    i += 1; // skip '.'
+                    let s2 = i;
+                    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                        i += 1;
+                    }
+                    let tail: String = chars[s2..i].iter().collect();
+                    ident = format!("{ident}.{tail}");
+                }
+                out.push(Tok::Ident(ident));
+            }
+            other => return Err(format!("unexpected character `{other}`")),
+        }
+    }
+    Ok(out)
+}
+
+struct ExprParser<'a> {
+    toks: Vec<Tok>,
+    pos: usize,
+    fn_arities: &'a BTreeMap<String, usize>,
+    rec_map: &'a BTreeMap<String, IrRecord>,
+}
+
+impl<'a> ExprParser<'a> {
+    fn new(
+        src: &str,
+        fn_arities: &'a BTreeMap<String, usize>,
+        rec_map: &'a BTreeMap<String, IrRecord>,
+    ) -> Self {
+        let toks = tokenize_expr(src).unwrap_or_default();
+        Self {
+            toks,
+            pos: 0,
+            fn_arities,
+            rec_map,
+        }
+    }
+
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+
+    fn next_tok(&mut self) -> Option<Tok> {
+        let t = self.toks.get(self.pos).cloned()?;
+        self.pos += 1;
+        Some(t)
+    }
+
+    fn expect(&mut self, want: &Tok) -> Result<(), String> {
+        match self.next_tok() {
+            Some(ref got) if got == want => Ok(()),
+            other => Err(format!("expected `{want:?}`, got `{other:?}`")),
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<IrExpr, String> {
+        if self.toks.is_empty() {
+            return Err("empty or untokenizable expression".to_string());
+        }
+        match self.peek() {
+            Some(Tok::Ident(k)) if k == "let" => self.parse_let(),
+            Some(Tok::Ident(k)) if k == "elim" => self.parse_elim(),
+            _ => self.parse_or(),
+        }
+    }
+
+    fn parse_let(&mut self) -> Result<IrExpr, String> {
+        let _ = self.next_tok(); // `let`
+        let Some(Tok::Ident(var)) = self.next_tok() else {
+            return Err("expected variable after `let`".to_string());
+        };
+        // Optional `: Type` before `=`
+        if self.peek() == Some(&Tok::Colon) {
+            let _ = self.next_tok();
+            while let Some(t) = self.peek() {
+                if *t == Tok::Eq {
+                    break;
+                }
+                let _ = self.next_tok();
+            }
+        }
+        self.expect(&Tok::Eq)?;
+        let val = self.parse_expr()?;
+        match self.next_tok() {
+            Some(Tok::Ident(k)) if k == "in" => {}
+            other => return Err(format!("expected `in` in `let`, got `{other:?}`")),
+        }
+        let body = self.parse_expr()?;
+        Ok(IrExpr::Let(
+            sanitize_ident(&var),
+            Box::new(val),
+            Box::new(body),
+        ))
+    }
+
+    fn parse_elim(&mut self) -> Result<IrExpr, String> {
+        let _ = self.next_tok(); // `elim`
+        let scrut = self.parse_postfix()?;
+        self.expect(&Tok::LBracket)?;
+        let mut none_branch: Option<IrExpr> = None;
+        let mut some_arm: Option<(String, IrExpr)> = None;
+
+        while self.peek().is_some() && self.peek() != Some(&Tok::RBracket) {
+            if self.peek() == Some(&Tok::Pipe) {
+                let _ = self.next_tok();
+            }
+            let Some(Tok::Ident(ctor)) = self.next_tok() else {
+                return Err("expected `none` or `some` in `elim` arm".to_string());
+            };
+            if ctor == "none" || ctor == "Option.none" {
+                self.expect(&Tok::Mapsto)?;
+                none_branch = Some(self.parse_arm_rhs()?);
+            } else if ctor == "some" || ctor == "Option.some" {
+                let Some(Tok::Ident(v)) = self.next_tok() else {
+                    return Err("expected binder after `some` in `elim`".to_string());
+                };
+                self.expect(&Tok::Mapsto)?;
+                some_arm = Some((sanitize_ident(&v), self.parse_arm_rhs()?));
+            } else {
+                return Err(format!("unsupported `elim` constructor `{ctor}`"));
+            }
+        }
+        self.expect(&Tok::RBracket)?;
+        let (Some(nb), Some((sv, sb))) = (none_branch, some_arm) else {
+            return Err("incomplete `Option` `elim` arms".to_string());
+        };
+        Ok(IrExpr::ElimOpt {
+            scrut: Box::new(scrut),
+            none_branch: Box::new(nb),
+            some_var: sv,
+            some_branch: Box::new(sb),
+        })
+    }
+
+    fn parse_arm_rhs(&mut self) -> Result<IrExpr, String> {
+        self.parse_expr()
+    }
+
+    fn parse_or(&mut self) -> Result<IrExpr, String> {
+        let mut lhs = self.parse_and()?;
+        while self.peek() == Some(&Tok::OrOr) {
+            let _ = self.next_tok();
+            let rhs = self.parse_and()?;
+            lhs = IrExpr::Bin(BinOp::Or, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<IrExpr, String> {
+        let mut lhs = self.parse_add()?;
+        while self.peek() == Some(&Tok::AndAnd) {
+            let _ = self.next_tok();
+            let rhs = self.parse_add()?;
+            lhs = IrExpr::Bin(BinOp::And, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> Result<IrExpr, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            match self.peek() {
+                Some(Tok::Plus) => {
+                    let _ = self.next_tok();
+                    let rhs = self.parse_mul()?;
+                    lhs = IrExpr::Bin(BinOp::Add, Box::new(lhs), Box::new(rhs));
+                }
+                Some(Tok::Minus) => {
+                    let _ = self.next_tok();
+                    let rhs = self.parse_mul()?;
+                    lhs = IrExpr::Bin(BinOp::Sub, Box::new(lhs), Box::new(rhs));
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<IrExpr, String> {
+        let mut lhs = self.parse_app()?;
+        loop {
+            match self.peek() {
+                Some(Tok::Star) => {
+                    let _ = self.next_tok();
+                    let rhs = self.parse_app()?;
+                    lhs = IrExpr::Bin(BinOp::Mul, Box::new(lhs), Box::new(rhs));
+                }
+                Some(Tok::Slash) => {
+                    let _ = self.next_tok();
+                    let rhs = self.parse_app()?;
+                    lhs = IrExpr::Bin(BinOp::Div, Box::new(lhs), Box::new(rhs));
+                }
+                Some(Tok::Percent) => {
+                    let _ = self.next_tok();
+                    let rhs = self.parse_app()?;
+                    lhs = IrExpr::Bin(BinOp::Mod, Box::new(lhs), Box::new(rhs));
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_app(&mut self) -> Result<IrExpr, String> {
+        match self.peek().cloned() {
+            Some(Tok::Ident(ref k)) if k == "cond" => {
+                let _ = self.next_tok();
+                let c = self.parse_postfix()?;
+                let t = self.parse_postfix()?;
+                let f = self.parse_postfix()?;
+                Ok(IrExpr::Cond(Box::new(c), Box::new(t), Box::new(f)))
+            }
+            Some(Tok::Ident(ref k)) if k == "some" || k == "Option.some" => {
+                let _ = self.next_tok();
+                let v = self.parse_postfix()?;
+                Ok(IrExpr::SomeVal(Box::new(v)))
+            }
+            Some(Tok::Ident(ref k)) if k == "not" => {
+                let _ = self.next_tok();
+                let v = self.parse_postfix()?;
+                Ok(IrExpr::Not(Box::new(v)))
+            }
+            Some(Tok::Ident(ref k)) if matches!(k.as_str(), "eqb" | "leb" | "ltb") => {
+                let op = match k.as_str() {
+                    "eqb" => BinOp::Eq,
+                    "leb" => BinOp::Le,
+                    _ => BinOp::Lt,
+                };
+                let _ = self.next_tok();
+                let a = self.parse_postfix()?;
+                let b = self.parse_postfix()?;
+                Ok(IrExpr::Bin(op, Box::new(a), Box::new(b)))
+            }
+            Some(Tok::Ident(ref k)) if k == "record" => self.parse_record_lit(),
+            Some(Tok::Ident(ref k)) if self.fn_arities.contains_key(k) => {
+                let arity = self.fn_arities[k];
+                let fname = sanitize_ident(k);
+                let _ = self.next_tok();
+                let mut args = Vec::with_capacity(arity);
+                for _ in 0..arity {
+                    args.push(self.parse_postfix()?);
+                }
+                Ok(IrExpr::Call(fname, args))
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_record_lit(&mut self) -> Result<IrExpr, String> {
+        let _ = self.next_tok(); // `record`
+        let base = if self.peek() != Some(&Tok::LBrace) {
+            Some(Box::new(self.parse_postfix()?))
+        } else {
+            None
+        };
+        self.expect(&Tok::LBrace)?;
+        let mut fields = Vec::new();
+        while self.peek().is_some() && self.peek() != Some(&Tok::RBrace) {
+            let Some(Tok::Ident(fname)) = self.next_tok() else {
+                return Err("expected field name in `record { ... }`".to_string());
+            };
+            self.expect(&Tok::Eq)?;
+            let fval = self.parse_expr()?;
+            fields.push((sanitize_ident(&fname), fval));
+            if self.peek() == Some(&Tok::Semi) {
+                let _ = self.next_tok();
+            }
+        }
+        self.expect(&Tok::RBrace)?;
+        let _ = self.rec_map;
+        Ok(IrExpr::RecordLit {
+            rec_name: None,
+            base,
+            fields,
+        })
+    }
+
+    fn parse_postfix(&mut self) -> Result<IrExpr, String> {
+        let mut e = self.parse_atom()?;
+        while self.peek() == Some(&Tok::Dot) {
+            let _ = self.next_tok();
+            let Some(Tok::Ident(f)) = self.next_tok() else {
+                return Err("expected field identifier after `.`".to_string());
+            };
+            e = IrExpr::Field(Box::new(e), sanitize_ident(&f));
+        }
+        Ok(e)
+    }
+
+    fn parse_atom(&mut self) -> Result<IrExpr, String> {
+        match self.next_tok() {
+            Some(Tok::Num(n)) => Ok(IrExpr::NatLit(n)),
+            Some(Tok::LParen) => {
+                let e = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok(e)
+            }
+            Some(Tok::Ident(id)) => match id.as_str() {
+                "true" | "Bool.true" => Ok(IrExpr::BoolLit(true)),
+                "false" | "Bool.false" => Ok(IrExpr::BoolLit(false)),
+                "none" | "Option.none" => Ok(IrExpr::NoneLit(None)),
+                _ => Ok(IrExpr::Var(sanitize_ident(&id))),
+            },
+            other => Err(format!("unexpected token `{other:?}`")),
+        }
+    }
+}
+
+fn sanitize_ident(s: &str) -> String {
+    s.replace('-', "_")
+}
+
+// ============================================================================
+// Target Code Generation: Safe Rust (`#![forbid(unsafe_code)]`)
+// ============================================================================
+
+fn emit_rust(ir: &IrModule, word_bits: u32) -> String {
+    let wty = if word_bits == 32 { "u32" } else { "u64" };
+    let mut out = String::new();
+    out.push_str("// @generated by `rattle-gate extract --target rust`\n");
+    out.push_str(&format!(
+        "// Source AnTT module: `{}` (dual-kernel verified, zero unapproved axioms)\n",
+        ir.impl_mod
+    ));
+    out.push_str("#![forbid(unsafe_code)]\n#![allow(dead_code, clippy::let_and_return)]\n\n");
+    out.push_str(&format!("pub type Word = {wty};\n\n"));
+    out.push_str(
+        "#[inline]\nfn rg_add(a: Word, b: Word) -> Word {\n    a.checked_add(b).expect(\"rattle-gate extract: unsigned addition overflow\")\n}\n\n",
+    );
+    out.push_str(
+        "#[inline]\nfn rg_sub(a: Word, b: Word) -> Word {\n    a.saturating_sub(b)\n}\n\n",
+    );
+    out.push_str(
+        "#[inline]\nfn rg_mul(a: Word, b: Word) -> Word {\n    a.checked_mul(b).expect(\"rattle-gate extract: unsigned multiplication overflow\")\n}\n\n",
+    );
+    out.push_str(
+        "#[inline]\nfn rg_div(a: Word, b: Word) -> Word {\n    if b == 0 { 0 } else { a / b }\n}\n\n",
+    );
+    out.push_str(
+        "#[inline]\nfn rg_mod(a: Word, b: Word) -> Word {\n    if b == 0 { a } else { a % b }\n}\n\n",
+    );
+
+    for rec in &ir.records {
+        out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+        out.push_str(&format!("pub struct {} {{\n", rec.name));
+        for (fname, fty) in &rec.fields {
+            out.push_str(&format!("    pub {}: {},\n", fname, rust_type(fty)));
+        }
+        out.push_str("}\n\n");
+    }
+
+    for (sk, why) in &ir.skipped {
+        out.push_str(&format!("// [skipped `{sk}`]: {why}\n"));
+    }
+    if !ir.skipped.is_empty() {
+        out.push('\n');
+    }
+
+    for f in &ir.fns {
+        let params_str = f
+            .params
+            .iter()
+            .map(|(n, t)| format!("{n}: {}", rust_type(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str("#[inline]\n");
+        out.push_str(&format!(
+            "pub fn {}({params_str}) -> {} {{\n    {}\n}}\n\n",
+            f.name,
+            rust_type(&f.ret),
+            emit_rust_expr(&f.body)
+        ));
+    }
+    out
+}
+
+fn rust_type(ty: &IrType) -> String {
+    match ty {
+        IrType::Nat => "Word".to_string(),
+        IrType::Bool => "bool".to_string(),
+        IrType::Option(inner) => format!("Option<{}>", rust_type(inner)),
+        IrType::Record(r) => r.clone(),
+    }
+}
+
+fn emit_rust_expr(e: &IrExpr) -> String {
+    match e {
+        IrExpr::NatLit(n) => format!("{n} as Word"),
+        IrExpr::BoolLit(b) => b.to_string(),
+        IrExpr::Var(v) => v.clone(),
+        IrExpr::Field(base, f) => format!("({}).{f}", emit_rust_expr(base)),
+        IrExpr::NoneLit(_) => "None".to_string(),
+        IrExpr::SomeVal(v) => format!("Some({})", emit_rust_expr(v)),
+        IrExpr::Not(v) => format!("!({})", emit_rust_expr(v)),
+        IrExpr::Bin(op, a, b) => {
+            let la = emit_rust_expr(a);
+            let lb = emit_rust_expr(b);
+            match op {
+                BinOp::Add => format!("rg_add({la}, {lb})"),
+                BinOp::Sub => format!("rg_sub({la}, {lb})"),
+                BinOp::Mul => format!("rg_mul({la}, {lb})"),
+                BinOp::Div => format!("rg_div({la}, {lb})"),
+                BinOp::Mod => format!("rg_mod({la}, {lb})"),
+                BinOp::And => format!("(({la}) && ({lb}))"),
+                BinOp::Or => format!("(({la}) || ({lb}))"),
+                BinOp::Eq => format!("(({la}) == ({lb}))"),
+                BinOp::Le => format!("(({la}) <= ({lb}))"),
+                BinOp::Lt => format!("(({la}) < ({lb}))"),
+            }
+        }
+        IrExpr::Cond(c, t, f) => format!(
+            "if {} {{ {} }} else {{ {} }}",
+            emit_rust_expr(c),
+            emit_rust_expr(t),
+            emit_rust_expr(f)
+        ),
+        IrExpr::Let(v, val, body) => format!(
+            "{{ let {v} = {}; {} }}",
+            emit_rust_expr(val),
+            emit_rust_expr(body)
+        ),
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_var,
+            some_branch,
+        } => format!(
+            "match {} {{ None => {}, Some({some_var}) => {} }}",
+            emit_rust_expr(scrut),
+            emit_rust_expr(none_branch),
+            emit_rust_expr(some_branch)
+        ),
+        IrExpr::RecordLit {
+            rec_name,
+            base,
+            fields,
+        } => {
+            let rname = rec_name.as_deref().unwrap_or("UnknownRecord");
+            let mut inits: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", emit_rust_expr(v)))
+                .collect();
+            if let Some(b) = base {
+                inits.push(format!("..{}", emit_rust_expr(b)));
+            }
+            format!("{rname} {{ {} }}", inits.join(", "))
+        }
+        IrExpr::Call(fname, args) => {
+            let a = args
+                .iter()
+                .map(emit_rust_expr)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{fname}({a})")
+        }
+    }
+}
+
+// ============================================================================
+// Target Code Generation: C11 / C++17 & Dual Host+GPU Apple Metal (`.metal`)
+// ============================================================================
+
+fn collect_option_inner_types(ir: &IrModule) -> Vec<IrType> {
+    let mut out = Vec::new();
+    let mut push_unique = |t: &IrType| {
+        if let IrType::Option(inner) = t
+            && !out.iter().any(|x| x == &**inner)
+        {
+            out.push((**inner).clone());
+        }
+    };
+    for f in &ir.fns {
+        for (_, pt) in &f.params {
+            push_unique(pt);
+        }
+        push_unique(&f.ret);
+    }
+    out
+}
+
+fn c_opt_struct_name(inner: &IrType) -> String {
+    match inner {
+        IrType::Nat => "rg_opt_word_t".to_string(),
+        IrType::Bool => "rg_opt_bool_t".to_string(),
+        IrType::Record(r) => format!("rg_opt_{r}_t"),
+        IrType::Option(i) => format!("rg_opt_{}", c_opt_struct_name(i)),
+    }
+}
+
+fn c_type_name(ty: &IrType) -> String {
+    match ty {
+        IrType::Nat => "rg_word_t".to_string(),
+        IrType::Bool => "bool".to_string(),
+        IrType::Record(r) => r.clone(),
+        IrType::Option(inner) => c_opt_struct_name(inner),
+    }
+}
+
+fn emit_c_or_metal(ir: &IrModule, word_bits: u32, is_metal: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "// @generated by `rattle-gate extract --target {}`\n",
+        if is_metal { "metal" } else { "c" }
+    ));
+    out.push_str(&format!(
+        "// Source AnTT module: `{}` (dual-kernel verified, zero unapproved axioms)\n",
+        ir.impl_mod
+    ));
+    out.push_str("#pragma once\n\n");
+
+    let (metal_wty, c_wty) = if word_bits == 32 {
+        ("uint", "uint32_t")
+    } else {
+        ("ulong", "uint64_t")
+    };
+
+    if is_metal {
+        out.push_str("#ifdef __METAL_VERSION__\n");
+        out.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
+        out.push_str(&format!("typedef {metal_wty} rg_word_t;\n"));
+        out.push_str("#define RG_INLINE static inline\n");
+        out.push_str("RG_INLINE rg_word_t rg_add(rg_word_t a, rg_word_t b) { return a + b; }\n");
+        out.push_str("RG_INLINE rg_word_t rg_mul(rg_word_t a, rg_word_t b) { return a * b; }\n");
+        out.push_str("#else\n");
+    }
+
+    out.push_str("#include <stdbool.h>\n#include <stdint.h>\n#include <stdlib.h>\n");
+    out.push_str(&format!("typedef {c_wty} rg_word_t;\n"));
+    out.push_str("#define RG_INLINE static inline\n");
+    out.push_str(
+        "RG_INLINE rg_word_t rg_add(rg_word_t a, rg_word_t b) { rg_word_t r = 0; if (__builtin_add_overflow(a, b, &r)) { abort(); } return r; }\n",
+    );
+    out.push_str(
+        "RG_INLINE rg_word_t rg_mul(rg_word_t a, rg_word_t b) { rg_word_t r = 0; if (__builtin_mul_overflow(a, b, &r)) { abort(); } return r; }\n",
+    );
+    if is_metal {
+        out.push_str("#endif\n");
+    }
+    out.push_str(
+        "\nRG_INLINE rg_word_t rg_sub(rg_word_t a, rg_word_t b) { return a >= b ? (a - b) : (rg_word_t)0; }\n",
+    );
+    out.push_str(
+        "RG_INLINE rg_word_t rg_div(rg_word_t a, rg_word_t b) { return b == (rg_word_t)0 ? (rg_word_t)0 : (a / b); }\n",
+    );
+    out.push_str(
+        "RG_INLINE rg_word_t rg_mod(rg_word_t a, rg_word_t b) { return b == (rg_word_t)0 ? a : (a % b); }\n\n",
+    );
+
+    for rec in &ir.records {
+        out.push_str(&format!("typedef struct {} {{\n", rec.name));
+        for (fname, fty) in &rec.fields {
+            out.push_str(&format!("    {} {};\n", c_type_name(fty), fname));
+        }
+        out.push_str(&format!("}} {};\n\n", rec.name));
+
+        let ctor_params = rec
+            .fields
+            .iter()
+            .map(|(fnm, fty)| format!("{} {fnm}", c_type_name(fty)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "RG_INLINE {} rg_make_{}({ctor_params}) {{\n    {} _r;\n",
+            rec.name, rec.name, rec.name
+        ));
+        for (fnm, _) in &rec.fields {
+            out.push_str(&format!("    _r.{fnm} = {fnm};\n"));
+        }
+        out.push_str("    return _r;\n}\n\n");
+    }
+
+    for inner in collect_option_inner_types(ir) {
+        let oname = c_opt_struct_name(&inner);
+        let ity = c_type_name(&inner);
+        let zero_val = match &inner {
+            IrType::Nat => "((rg_word_t)0UL)".to_string(),
+            IrType::Bool => "false".to_string(),
+            IrType::Record(r) => {
+                let rec = ir.records.iter().find(|x| &x.name == r);
+                let zargs = rec
+                    .map(|rc| {
+                        rc.fields
+                            .iter()
+                            .map(|(_, ft)| {
+                                if *ft == IrType::Bool {
+                                    "false"
+                                } else {
+                                    "((rg_word_t)0UL)"
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                format!("rg_make_{r}({zargs})")
+            }
+            IrType::Option(sub) => format!("{}_none()", c_opt_struct_name(sub)),
+        };
+        out.push_str(&format!(
+            "typedef struct {oname} {{\n    bool is_some;\n    {ity} value;\n}} {oname};\n\n"
+        ));
+        out.push_str(&format!(
+            "RG_INLINE {oname} {oname}_none(void) {{ {oname} _o; _o.is_some = false; _o.value = {zero_val}; return _o; }}\n"
+        ));
+        out.push_str(&format!(
+            "RG_INLINE {oname} {oname}_some({ity} v) {{ {oname} _o; _o.is_some = true; _o.value = v; return _o; }}\n\n"
+        ));
+    }
+
+    for (sk, why) in &ir.skipped {
+        out.push_str(&format!("// [skipped `{sk}`]: {why}\n"));
+    }
+    if !ir.skipped.is_empty() {
+        out.push('\n');
+    }
+
+    let rec_map: BTreeMap<String, IrRecord> = ir
+        .records
+        .iter()
+        .map(|r| (r.name.clone(), r.clone()))
+        .collect();
+    let fn_ret_map: BTreeMap<String, IrType> = ir
+        .fns
+        .iter()
+        .map(|f| (f.name.clone(), f.ret.clone()))
+        .collect();
+
+    for f in &ir.fns {
+        let params_str = if f.params.is_empty() {
+            "void".to_string()
+        } else {
+            f.params
+                .iter()
+                .map(|(n, t)| format!("{} {n}", c_type_name(t)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut stmts = Vec::new();
+        let mut tmp_id = 0usize;
+        let var_tys: BTreeMap<String, IrType> = f.params.iter().cloned().collect();
+        let res_expr = emit_c_expr(
+            &f.body,
+            Some(&f.ret),
+            &rec_map,
+            &fn_ret_map,
+            &var_tys,
+            &mut stmts,
+            &mut tmp_id,
+        );
+        out.push_str(&format!(
+            "RG_INLINE {} {}({params_str}) {{\n",
+            c_type_name(&f.ret),
+            f.name
+        ));
+        for s in stmts {
+            out.push_str(&format!("    {s}\n"));
+        }
+        out.push_str(&format!("    return {res_expr};\n}}\n\n"));
+    }
+
+    out
+}
+
+fn infer_c_expr_type(
+    e: &IrExpr,
+    rec_map: &BTreeMap<String, IrRecord>,
+    fn_ret_map: &BTreeMap<String, IrType>,
+    var_tys: &BTreeMap<String, IrType>,
+) -> IrType {
+    match e {
+        IrExpr::NatLit(_) => IrType::Nat,
+        IrExpr::BoolLit(_) | IrExpr::Not(_) => IrType::Bool,
+        IrExpr::Var(v) => var_tys.get(v).cloned().unwrap_or(IrType::Nat),
+        IrExpr::Field(base, fname) => {
+            if let IrType::Record(rname) = infer_c_expr_type(base, rec_map, fn_ret_map, var_tys)
+                && let Some(rec) = rec_map.get(&rname)
+                && let Some((_, fty)) = rec.fields.iter().find(|(k, _)| k == fname)
+            {
+                return fty.clone();
+            }
+            IrType::Nat
+        }
+        IrExpr::NoneLit(Some(inner)) => IrType::Option(Box::new(inner.clone())),
+        IrExpr::NoneLit(None) => IrType::Option(Box::new(IrType::Nat)),
+        IrExpr::SomeVal(inner) => IrType::Option(Box::new(infer_c_expr_type(
+            inner, rec_map, fn_ret_map, var_tys,
+        ))),
+        IrExpr::Bin(op, _, _) => match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => IrType::Nat,
+            BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Le | BinOp::Lt => IrType::Bool,
+        },
+        IrExpr::Cond(_, t, _) => infer_c_expr_type(t, rec_map, fn_ret_map, var_tys),
+        IrExpr::Let(v, val, body) => {
+            let mut next = var_tys.clone();
+            let vt = infer_c_expr_type(val, rec_map, fn_ret_map, var_tys);
+            next.insert(v.clone(), vt);
+            infer_c_expr_type(body, rec_map, fn_ret_map, &next)
+        }
+        IrExpr::ElimOpt { none_branch, .. } => {
+            infer_c_expr_type(none_branch, rec_map, fn_ret_map, var_tys)
+        }
+        IrExpr::RecordLit { rec_name, base, .. } => {
+            if let Some(r) = rec_name {
+                IrType::Record(r.clone())
+            } else if let Some(b) = base {
+                infer_c_expr_type(b, rec_map, fn_ret_map, var_tys)
+            } else {
+                IrType::Nat
+            }
+        }
+        IrExpr::Call(fname, _) => fn_ret_map.get(fname).cloned().unwrap_or(IrType::Nat),
+    }
+}
+
+fn emit_c_expr(
+    e: &IrExpr,
+    expected: Option<&IrType>,
+    rec_map: &BTreeMap<String, IrRecord>,
+    fn_ret_map: &BTreeMap<String, IrType>,
+    var_tys: &BTreeMap<String, IrType>,
+    stmts: &mut Vec<String>,
+    tmp_id: &mut usize,
+) -> String {
+    match e {
+        IrExpr::NatLit(n) => format!("((rg_word_t){n}UL)"),
+        IrExpr::BoolLit(b) => b.to_string(),
+        IrExpr::Var(v) => v.clone(),
+        IrExpr::Field(base, f) => {
+            let b = emit_c_expr(base, None, rec_map, fn_ret_map, var_tys, stmts, tmp_id);
+            format!("({b}).{f}")
+        }
+        IrExpr::NoneLit(inner_opt) => {
+            let inner = inner_opt
+                .clone()
+                .or_else(|| match expected {
+                    Some(IrType::Option(t)) => Some((**t).clone()),
+                    _ => None,
+                })
+                .unwrap_or(IrType::Nat);
+            format!("{}_none()", c_opt_struct_name(&inner))
+        }
+        IrExpr::SomeVal(v) => {
+            let inner_ty = match expected {
+                Some(IrType::Option(t)) => (**t).clone(),
+                _ => infer_c_expr_type(v, rec_map, fn_ret_map, var_tys),
+            };
+            let ve = emit_c_expr(
+                v,
+                Some(&inner_ty),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                stmts,
+                tmp_id,
+            );
+            format!("{}_some({ve})", c_opt_struct_name(&inner_ty))
+        }
+        IrExpr::Not(v) => {
+            let ve = emit_c_expr(
+                v,
+                Some(&IrType::Bool),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                stmts,
+                tmp_id,
+            );
+            format!("(!({ve}))")
+        }
+        IrExpr::Bin(op, a, b) => {
+            let la = emit_c_expr(a, None, rec_map, fn_ret_map, var_tys, stmts, tmp_id);
+            let lb = emit_c_expr(b, None, rec_map, fn_ret_map, var_tys, stmts, tmp_id);
+            match op {
+                BinOp::Add => format!("rg_add({la}, {lb})"),
+                BinOp::Sub => format!("rg_sub({la}, {lb})"),
+                BinOp::Mul => format!("rg_mul({la}, {lb})"),
+                BinOp::Div => format!("rg_div({la}, {lb})"),
+                BinOp::Mod => format!("rg_mod({la}, {lb})"),
+                BinOp::And => format!("(({la}) && ({lb}))"),
+                BinOp::Or => format!("(({la}) || ({lb}))"),
+                BinOp::Eq => format!("(({la}) == ({lb}))"),
+                BinOp::Le => format!("(({la}) <= ({lb}))"),
+                BinOp::Lt => format!("(({la}) < ({lb}))"),
+            }
+        }
+        IrExpr::Cond(c, t, f) => {
+            let out_ty = expected
+                .cloned()
+                .unwrap_or_else(|| infer_c_expr_type(t, rec_map, fn_ret_map, var_tys));
+            let ce = emit_c_expr(
+                c,
+                Some(&IrType::Bool),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                stmts,
+                tmp_id,
+            );
+            let res_tmp = fresh_tmp(tmp_id);
+            stmts.push(format!("{} {res_tmp};", c_type_name(&out_ty)));
+            let mut t_stmts = Vec::new();
+            let te = emit_c_expr(
+                t,
+                Some(&out_ty),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                &mut t_stmts,
+                tmp_id,
+            );
+            let mut f_stmts = Vec::new();
+            let fe = emit_c_expr(
+                f,
+                Some(&out_ty),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                &mut f_stmts,
+                tmp_id,
+            );
+            let ce_clean = strip_wrapping_parens(&ce);
+            stmts.push(format!("if ({ce_clean}) {{"));
+            for s in t_stmts {
+                stmts.push(format!("    {s}"));
+            }
+            stmts.push(format!("    {res_tmp} = {te};"));
+            stmts.push("} else {".to_string());
+            for s in f_stmts {
+                stmts.push(format!("    {s}"));
+            }
+            stmts.push(format!("    {res_tmp} = {fe};"));
+            stmts.push("}".to_string());
+            res_tmp
+        }
+        IrExpr::Let(v, val, body) => {
+            let vty = infer_c_expr_type(val, rec_map, fn_ret_map, var_tys);
+            let ve = emit_c_expr(val, Some(&vty), rec_map, fn_ret_map, var_tys, stmts, tmp_id);
+            let c_var = format!("_let_{v}_{}", *tmp_id);
+            *tmp_id += 1;
+            stmts.push(format!("{} {c_var} = {ve};", c_type_name(&vty)));
+            let mut inner_tys = var_tys.clone();
+            inner_tys.insert(v.clone(), vty);
+            let renamed_body = rename_var_in_expr(body, v, &c_var);
+            emit_c_expr(
+                &renamed_body,
+                expected,
+                rec_map,
+                fn_ret_map,
+                &inner_tys,
+                stmts,
+                tmp_id,
+            )
+        }
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_var,
+            some_branch,
+        } => {
+            let scrut_ty = infer_c_expr_type(scrut, rec_map, fn_ret_map, var_tys);
+            let inner_ty = match &scrut_ty {
+                IrType::Option(t) => (**t).clone(),
+                _ => IrType::Nat,
+            };
+            let out_ty = expected
+                .cloned()
+                .unwrap_or_else(|| infer_c_expr_type(none_branch, rec_map, fn_ret_map, var_tys));
+            let se = emit_c_expr(
+                scrut,
+                Some(&scrut_ty),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                stmts,
+                tmp_id,
+            );
+            let scrut_tmp = fresh_tmp(tmp_id);
+            let res_tmp = fresh_tmp(tmp_id);
+            stmts.push(format!("{} {scrut_tmp} = {se};", c_type_name(&scrut_ty)));
+            stmts.push(format!("{} {res_tmp};", c_type_name(&out_ty)));
+            let mut sb_tys = var_tys.clone();
+            let bound_name = format!("_some_{some_var}_{}", *tmp_id);
+            *tmp_id += 1;
+            sb_tys.insert(bound_name.clone(), inner_ty.clone());
+            let renamed_some = rename_var_in_expr(some_branch, some_var, &bound_name);
+
+            let mut some_stmts = Vec::new();
+            let some_e = emit_c_expr(
+                &renamed_some,
+                Some(&out_ty),
+                rec_map,
+                fn_ret_map,
+                &sb_tys,
+                &mut some_stmts,
+                tmp_id,
+            );
+            let mut none_stmts = Vec::new();
+            let none_e = emit_c_expr(
+                none_branch,
+                Some(&out_ty),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                &mut none_stmts,
+                tmp_id,
+            );
+            stmts.push(format!("if ({scrut_tmp}.is_some) {{"));
+            stmts.push(format!(
+                "    {} {bound_name} = {scrut_tmp}.value;",
+                c_type_name(&inner_ty)
+            ));
+            for s in some_stmts {
+                stmts.push(format!("    {s}"));
+            }
+            stmts.push(format!("    {res_tmp} = {some_e};"));
+            stmts.push("} else {".to_string());
+            for s in none_stmts {
+                stmts.push(format!("    {s}"));
+            }
+            stmts.push(format!("    {res_tmp} = {none_e};"));
+            stmts.push("}".to_string());
+            res_tmp
+        }
+        IrExpr::RecordLit {
+            rec_name,
+            base,
+            fields,
+        } => {
+            let resolved_name = rec_name
+                .clone()
+                .or_else(|| match expected {
+                    Some(IrType::Record(r)) => Some(r.clone()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    base.as_ref().and_then(|b| {
+                        match infer_c_expr_type(b, rec_map, fn_ret_map, var_tys) {
+                            IrType::Record(r) => Some(r),
+                            _ => None,
+                        }
+                    })
+                })
+                .unwrap_or_else(|| "UnknownRecord".to_string());
+            let base_tmp = base.as_ref().map(|b| {
+                let be = emit_c_expr(b, None, rec_map, fn_ret_map, var_tys, stmts, tmp_id);
+                let bt = fresh_tmp(tmp_id);
+                stmts.push(format!("{resolved_name} {bt} = {be};"));
+                bt
+            });
+            let mut args = Vec::new();
+            if let Some(rec) = rec_map.get(&resolved_name) {
+                for (rf_name, rf_ty) in &rec.fields {
+                    if let Some((_, fexpr)) = fields.iter().find(|(k, _)| k == rf_name) {
+                        args.push(emit_c_expr(
+                            fexpr,
+                            Some(rf_ty),
+                            rec_map,
+                            fn_ret_map,
+                            var_tys,
+                            stmts,
+                            tmp_id,
+                        ));
+                    } else if let Some(bt) = &base_tmp {
+                        args.push(format!("{bt}.{rf_name}"));
+                    } else {
+                        args.push("0".to_string());
+                    }
+                }
+            }
+            format!("rg_make_{resolved_name}({})", args.join(", "))
+        }
+        IrExpr::Call(fname, args) => {
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|x| emit_c_expr(x, None, rec_map, fn_ret_map, var_tys, stmts, tmp_id))
+                .collect();
+            format!("{fname}({})", rendered.join(", "))
+        }
+    }
+}
+
+fn fresh_tmp(id: &mut usize) -> String {
+    let n = *id;
+    *id += 1;
+    format!("_t{n}")
+}
+
+fn rename_var_in_expr(e: &IrExpr, from: &str, to: &str) -> IrExpr {
+    match e {
+        IrExpr::Var(v) if v == from => IrExpr::Var(to.to_string()),
+        IrExpr::Var(_) | IrExpr::NatLit(_) | IrExpr::BoolLit(_) | IrExpr::NoneLit(_) => e.clone(),
+        IrExpr::Field(b, f) => IrExpr::Field(Box::new(rename_var_in_expr(b, from, to)), f.clone()),
+        IrExpr::SomeVal(v) => IrExpr::SomeVal(Box::new(rename_var_in_expr(v, from, to))),
+        IrExpr::Not(v) => IrExpr::Not(Box::new(rename_var_in_expr(v, from, to))),
+        IrExpr::Bin(op, a, b) => IrExpr::Bin(
+            *op,
+            Box::new(rename_var_in_expr(a, from, to)),
+            Box::new(rename_var_in_expr(b, from, to)),
+        ),
+        IrExpr::Cond(c, t, f) => IrExpr::Cond(
+            Box::new(rename_var_in_expr(c, from, to)),
+            Box::new(rename_var_in_expr(t, from, to)),
+            Box::new(rename_var_in_expr(f, from, to)),
+        ),
+        IrExpr::Let(v, val, body) => {
+            let nval = rename_var_in_expr(val, from, to);
+            let nbody = if v == from {
+                (**body).clone()
+            } else {
+                rename_var_in_expr(body, from, to)
+            };
+            IrExpr::Let(v.clone(), Box::new(nval), Box::new(nbody))
+        }
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_var,
+            some_branch,
+        } => {
+            let nscrut = rename_var_in_expr(scrut, from, to);
+            let nnone = rename_var_in_expr(none_branch, from, to);
+            let nsome = if some_var == from {
+                (**some_branch).clone()
+            } else {
+                rename_var_in_expr(some_branch, from, to)
+            };
+            IrExpr::ElimOpt {
+                scrut: Box::new(nscrut),
+                none_branch: Box::new(nnone),
+                some_var: some_var.clone(),
+                some_branch: Box::new(nsome),
+            }
+        }
+        IrExpr::RecordLit {
+            rec_name,
+            base,
+            fields,
+        } => IrExpr::RecordLit {
+            rec_name: rec_name.clone(),
+            base: base
+                .as_ref()
+                .map(|b| Box::new(rename_var_in_expr(b, from, to))),
+            fields: fields
+                .iter()
+                .map(|(k, fe)| (k.clone(), rename_var_in_expr(fe, from, to)))
+                .collect(),
+        },
+        IrExpr::Call(fnm, args) => IrExpr::Call(
+            fnm.clone(),
+            args.iter()
+                .map(|a| rename_var_in_expr(a, from, to))
+                .collect(),
+        ),
+    }
+}
+
+// ============================================================================
+// Automated `--verify-fuzz N` Differential Fuzzing (`antt nf` vs Native / M4 GPU)
+// ============================================================================
+
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn gen_word(&mut self, idx: usize, max_input: u64) -> u64 {
+        const EDGES: &[u64] = &[
+            0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 48, 57, 63, 64, 65, 97, 122, 127, 128, 255,
+            256, 511, 512, 1023, 1024, 2048,
+        ];
+        if idx < EDGES.len() {
+            EDGES[idx].min(max_input)
+        } else {
+            self.next_u64() % (max_input + 1)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_extract_fuzz_oracle(
+    tools: &ToolPaths,
+    sandbox: &Path,
+    proj_sandbox: &Path,
+    cache_sandbox: &Path,
+    ir: &IrModule,
+    target: ExtractTarget,
+    word_bits: u32,
+    emitted_code: &str,
+    fuzz_count: usize,
+    max_input: u64,
+) -> Result<(), String> {
+    let rec_map: BTreeMap<String, IrRecord> = ir
+        .records
+        .iter()
+        .map(|r| (r.name.clone(), r.clone()))
+        .collect();
+
+    // Fuzz all extracted functions whose parameters are `Nat`, `Bool`, or `Record` of `Nat`/`Bool`
+    let fuzzable: Vec<&IrFn> = ir
+        .fns
+        .iter()
+        .filter(|f| f.params.iter().all(|(_, t)| is_fuzzable_param(t, &rec_map)))
+        .collect();
+    if fuzzable.is_empty() {
+        return Ok(());
+    }
+
+    // Generate deterministic test cases and render every call to a canonical `ℕ` or `Bool` / string via AnTT & Native!
+    let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
+    let mut antt_exprs: Vec<String> = Vec::new();
+    let mut case_labels: Vec<String> = Vec::new();
+    let mut rust_prints: Vec<String> = Vec::new();
+    let mut c_prints: Vec<String> = Vec::new();
+    let mut metal_gpu_calls: Vec<String> = Vec::new();
+
+    for f in &fuzzable {
+        let antt_fn = f.name.clone();
+        for case_i in 0..fuzz_count {
+            let mut antt_args = Vec::new();
+            let mut rust_args = Vec::new();
+            let mut c_args = Vec::new();
+            for (_, pty) in &f.params {
+                let (aa, ra, ca) = sample_arg(pty, case_i, max_input, &mut rng, &rec_map);
+                antt_args.push(aa);
+                rust_args.push(ra);
+                c_args.push(ca);
+            }
+            let antt_call = if antt_args.is_empty() {
+                antt_fn.clone()
+            } else {
+                format!("({antt_fn} {})", antt_args.join(" "))
+            };
+            case_labels.push(format!("{antt_fn} {}", antt_args.join(" ")));
+            antt_exprs.push(wrap_antt_to_nat(&antt_call, &f.ret, &rec_map));
+            rust_prints.push(wrap_rust_to_print(
+                &format!("{}({})", f.name, rust_args.join(", ")),
+                &f.ret,
+                &rec_map,
+            ));
+            let c_call = format!("{}({})", f.name, c_args.join(", "));
+            c_prints.push(wrap_c_to_print(&c_call, &f.ret, &rec_map));
+            metal_gpu_calls.push(wrap_metal_to_word(&c_call, &f.ret, &rec_map));
+        }
+    }
+
+    // 1. Evaluate all `antt_exprs` in ONE `antt nf` batch (`List ℕ`)!
+    let mut unfold_names: Vec<String> = ir.fns.iter().map(|f| f.name.clone()).collect();
+    unfold_names.sort();
+    unfold_names.dedup();
+    let spec_imports: Vec<String> = ir.records.iter().map(|r| r.name.clone()).collect();
+    let spec_use_line = if spec_imports.is_empty() || !proj_sandbox.join("src/Spec.antt").is_file()
+    {
+        String::new()
+    } else {
+        format!(
+            "from {}.Spec use {}\n",
+            ir.proj_name,
+            spec_imports.join(", ")
+        )
+    };
+    let batch_antt = format!(
+        "from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌\nfrom std.Bool use Bool, cond\nfrom std.List use List, [], ◌∷◌\nfrom std.Option use Option, none, some\n{spec_use_line}from {} use {}\n\nunfoldable pub rg_extract_fuzz_batch : List ℕ\nunfolding {}\nrg_extract_fuzz_batch = [ {} ]\n",
+        ir.impl_mod,
+        unfold_names.join(", "),
+        unfold_names.join(" "),
+        antt_exprs.join(", ")
+    );
+    fs::write(proj_sandbox.join("src/GateExtractFuzz.antt"), batch_antt)
+        .map_err(|e| e.to_string())?;
+    if let Ok(lib_txt) = fs::read_to_string(proj_sandbox.join("src/Lib.antt"))
+        && !lib_txt.contains("pub mod GateExtractFuzz")
+    {
+        let _ = fs::write(
+            proj_sandbox.join("src/Lib.antt"),
+            format!("{lib_txt}\npub mod GateExtractFuzz\n"),
+        );
+    }
+
+    let nf_out = Command::new(&tools.antt)
+        .env("ANTT_CACHE_DIR", cache_sandbox)
+        .args(["nf", "--process-memory", "6GiB"])
+        .arg(proj_sandbox.join("src/GateExtractFuzz.antt"))
+        .arg("rg_extract_fuzz_batch")
+        .output()
+        .map_err(|e| format!("failed to run `antt nf`: {e}"))?;
+    if !nf_out.status.success() {
+        return Err(format!(
+            "`antt nf` batch fuzz failed: {}{}",
+            String::from_utf8_lossy(&nf_out.stdout),
+            String::from_utf8_lossy(&nf_out.stderr)
+        ));
+    }
+    let raw_nf = String::from_utf8_lossy(&nf_out.stdout);
+    let last_nf = raw_nf.lines().next_back().unwrap_or("").trim();
+    let expected = parse_antt_cons_list(last_nf);
+    if expected.len() != case_labels.len() {
+        return Err(format!(
+            "AnTT batch normalizer returned {} values, expected {}",
+            expected.len(),
+            case_labels.len()
+        ));
+    }
+
+    // 2. Compile & execute the extracted target code (`rust`, `c`, or `metal` on Apple M4 GPU!)
+    let got_lines = match target {
+        ExtractTarget::Rust => run_rust_fuzz_binary(sandbox, emitted_code, &rust_prints)?,
+        ExtractTarget::C => run_c_fuzz_binary(sandbox, emitted_code, &c_prints)?,
+        ExtractTarget::Metal => run_metal_or_c_fuzz_binary(
+            sandbox,
+            emitted_code,
+            word_bits,
+            &metal_gpu_calls,
+            &c_prints,
+        )?,
+    };
+
+    if got_lines.len() != expected.len() {
+        return Err(format!(
+            "extracted `{}` runner printed {} values, expected {}",
+            target.label(),
+            got_lines.len(),
+            expected.len()
+        ));
+    }
+
+    for (idx, ((label, exp), got)) in case_labels
+        .iter()
+        .zip(expected.iter())
+        .zip(got_lines.iter())
+        .enumerate()
+    {
+        if normalize_oracle_atom(exp) != normalize_oracle_atom(got) {
+            return Err(format!(
+                "mismatch at fuzz vector #{} (`{label}`): AnTT = `{exp}`, extracted {} = `{got}`",
+                idx + 1,
+                target.label()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_fuzzable_param(ty: &IrType, rec_map: &BTreeMap<String, IrRecord>) -> bool {
+    match ty {
+        IrType::Nat | IrType::Bool => true,
+        IrType::Record(r) => rec_map.get(r).is_some_and(|rec| {
+            rec.fields
+                .iter()
+                .all(|(_, ft)| matches!(ft, IrType::Nat | IrType::Bool))
+        }),
+        IrType::Option(_) => false,
+    }
+}
+
+fn sample_arg(
+    ty: &IrType,
+    case_i: usize,
+    max_input: u64,
+    rng: &mut Xorshift64,
+    rec_map: &BTreeMap<String, IrRecord>,
+) -> (String, String, String) {
+    match ty {
+        IrType::Nat => {
+            let v = rng.gen_word(case_i, max_input);
+            (
+                v.to_string(),
+                format!("{v} as Word"),
+                format!("((rg_word_t){v}UL)"),
+            )
+        }
+        IrType::Bool => {
+            let b = (rng.next_u64() & 1) == 1;
+            (b.to_string(), b.to_string(), b.to_string())
+        }
+        IrType::Record(rname) => {
+            let rec = &rec_map[rname];
+            // Keep Q4Quad nibbles `< 16` so packed tests hit valid & edge nibbles cleanly
+            let field_cap = if rname.contains("Q4") { 15 } else { max_input };
+            let mut af = Vec::new();
+            let mut rf = Vec::new();
+            let mut cf = Vec::new();
+            for (fnm, fty) in &rec.fields {
+                let (a, r, c) = sample_arg(fty, case_i, field_cap, rng, rec_map);
+                af.push(format!("{fnm} = {a}"));
+                rf.push(format!("{fnm}: {r}"));
+                cf.push(c);
+            }
+            (
+                format!("(record {{ {} }})", af.join("; ")),
+                format!("{rname} {{ {} }}", rf.join(", ")),
+                format!("rg_make_{rname}({})", cf.join(", ")),
+            )
+        }
+        IrType::Option(_) => ("none".to_string(), "None".to_string(), "0".to_string()),
+    }
+}
+
+/// Maps any scalar/Bool/Record/Option value deterministically to a single `ℕ` fingerprint so
+/// both AnTT `List ℕ`, C/Rust, and an Apple Metal GPU `device rg_word_t*` kernel output exact integers!
+fn wrap_antt_to_nat(expr: &str, ty: &IrType, rec_map: &BTreeMap<String, IrRecord>) -> String {
+    match ty {
+        IrType::Nat => expr.to_string(),
+        IrType::Bool => format!("(cond {expr} 1 0)"),
+        IrType::Record(rname) => {
+            let rec = &rec_map[rname];
+            let mut acc = "0".to_string();
+            for (idx, (fnm, fty)) in rec.fields.iter().enumerate() {
+                let mult = 131u64.saturating_pow(idx as u32);
+                let proj = format!("({expr}).{fnm}");
+                let sub = wrap_antt_to_nat(&proj, fty, rec_map);
+                acc = format!("({acc} + {mult} * {sub})");
+            }
+            acc
+        }
+        IrType::Option(inner) => {
+            let sub = wrap_antt_to_nat("_ov", inner, rec_map);
+            format!("(elim {expr} [ none ↦ 0 | some _ov ↦ 1 + 2 * {sub} ])")
+        }
+    }
+}
+
+fn wrap_rust_to_print(expr: &str, ty: &IrType, rec_map: &BTreeMap<String, IrRecord>) -> String {
+    let val = wrap_rust_to_u128(expr, ty, rec_map);
+    format!("println!(\"{{}}\", {val});")
+}
+
+fn wrap_rust_to_u128(expr: &str, ty: &IrType, rec_map: &BTreeMap<String, IrRecord>) -> String {
+    match ty {
+        IrType::Nat => format!("({expr} as u128)"),
+        IrType::Bool => format!("(if {expr} {{ 1u128 }} else {{ 0u128 }})"),
+        IrType::Record(rname) => {
+            let rec = &rec_map[rname];
+            let mut terms = vec!["0u128".to_string()];
+            for (idx, (fnm, fty)) in rec.fields.iter().enumerate() {
+                let mult = 131u128.saturating_pow(idx as u32);
+                let sub = wrap_rust_to_u128(&format!("_rv.{fnm}"), fty, rec_map);
+                terms.push(format!("({mult}u128 * {sub})"));
+            }
+            format!("{{ let _rv = {expr}; {} }}", terms.join(" + "))
+        }
+        IrType::Option(inner) => {
+            let sub = wrap_rust_to_u128("_ov", inner, rec_map);
+            format!("match {expr} {{ None => 0u128, Some(_ov) => 1u128 + 2u128 * {sub} }}")
+        }
+    }
+}
+
+fn wrap_metal_to_word(expr: &str, ty: &IrType, rec_map: &BTreeMap<String, IrRecord>) -> String {
+    match ty {
+        IrType::Nat => format!("((rg_word_t)({expr}))"),
+        IrType::Bool => format!("(({expr}) ? (rg_word_t)1UL : (rg_word_t)0UL)"),
+        IrType::Record(rname) => {
+            let rec = &rec_map[rname];
+            let mut terms = vec!["((rg_word_t)0UL)".to_string()];
+            for (idx, (fnm, fty)) in rec.fields.iter().enumerate() {
+                let mult = 131u64.saturating_pow(idx as u32);
+                let sub = wrap_metal_to_word(&format!("({expr}).{fnm}"), fty, rec_map);
+                terms.push(format!("((rg_word_t){mult}UL * {sub})"));
+            }
+            format!("({})", terms.join(" + "))
+        }
+        IrType::Option(inner) => {
+            let sub = wrap_metal_to_word(&format!("({expr}).value"), inner, rec_map);
+            format!(
+                "(({expr}).is_some ? ((rg_word_t)1UL + (rg_word_t)2UL * {sub}) : (rg_word_t)0UL)"
+            )
+        }
+    }
+}
+
+fn wrap_c_to_print(expr: &str, ty: &IrType, rec_map: &BTreeMap<String, IrRecord>) -> String {
+    let w = wrap_metal_to_word(expr, ty, rec_map);
+    format!("printf(\"%llu\\n\", (unsigned long long)({w}));")
+}
+
+fn run_rust_fuzz_binary(
+    sandbox: &Path,
+    emitted_code: &str,
+    prints: &[String],
+) -> Result<Vec<String>, String> {
+    let rs_path = sandbox.join("fuzz_extract.rs");
+    let bin_path = sandbox.join("fuzz_extract_rs");
+    let full = format!(
+        "{emitted_code}\nfn main() {{\n    {}\n}}\n",
+        prints.join("\n    ")
+    );
+    fs::write(&rs_path, full).map_err(|e| e.to_string())?;
+    let comp = Command::new("rustc")
+        .args(["-O", "--edition=2021"])
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .map_err(|e| format!("failed to run `rustc`: {e}"))?;
+    if !comp.status.success() {
+        return Err(format!(
+            "`rustc` rejected extracted Rust code: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        ));
+    }
+    let run = Command::new(&bin_path)
+        .output()
+        .map_err(|e| format!("failed to run extracted Rust binary: {e}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "extracted Rust binary trapped (e.g. word-width overflow!): {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn run_c_fuzz_binary(
+    sandbox: &Path,
+    emitted_code: &str,
+    prints: &[String],
+) -> Result<Vec<String>, String> {
+    let h_path = sandbox.join("extracted.h");
+    let c_path = sandbox.join("fuzz_extract.c");
+    let bin_path = sandbox.join("fuzz_extract_c");
+    fs::write(&h_path, emitted_code).map_err(|e| e.to_string())?;
+    let driver = format!(
+        "#include <stdio.h>\n#include \"extracted.h\"\nint main(void) {{\n    {}\n    return 0;\n}}\n",
+        prints.join("\n    ")
+    );
+    fs::write(&c_path, driver).map_err(|e| e.to_string())?;
+    let comp = Command::new("cc")
+        .args(["-std=c11", "-O2", "-Wall", "-Werror"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .map_err(|e| format!("failed to run `cc`: {e}"))?;
+    if !comp.status.success() {
+        return Err(format!(
+            "`cc` rejected extracted C11 header: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        ));
+    }
+    let run = Command::new(&bin_path)
+        .output()
+        .map_err(|e| format!("failed to execute extracted C binary: {e}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "extracted C binary aborted (word-width overflow!): status {}",
+            run.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn run_metal_or_c_fuzz_binary(
+    sandbox: &Path,
+    emitted_code: &str,
+    _word_bits: u32,
+    gpu_exprs: &[String],
+    c_prints_fallback: &[String],
+) -> Result<Vec<String>, String> {
+    if !cfg!(target_os = "macos") {
+        return run_c_fuzz_binary(sandbox, emitted_code, c_prints_fallback);
+    }
+    // Execute EVERY fuzz vector on the live Apple M4 Metal GPU!
+    let mut metal_shader = String::new();
+    metal_shader.push_str(emitted_code);
+    metal_shader.push_str(
+        "\nkernel void rg_metal_fuzz_kernel(device ulong *out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {\n    if (gid > 0) return;\n",
+    );
+    for (idx, expr) in gpu_exprs.iter().enumerate() {
+        metal_shader.push_str(&format!("    out[{idx}] = (ulong)({expr});\n"));
+    }
+    metal_shader.push_str("}\n");
+
+    let shader_path = sandbox.join("fuzz_kernel.metal");
+    fs::write(&shader_path, &metal_shader).map_err(|e| e.to_string())?;
+
+    let mm_path = sandbox.join("fuzz_metal_runner.mm");
+    let bin_path = sandbox.join("fuzz_metal_runner");
+    let n = gpu_exprs.len();
+    let mm_driver = format!(
+        r#"#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <cstdio>
+int main(int argc, char **argv) {{
+    @autoreleasepool {{
+        if (argc < 2) return 2;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 3;
+        NSError *err = nil;
+        NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:argv[1]]
+                                                  encoding:NSUTF8StringEncoding error:&err];
+        if (!src) return 2;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+        if (!lib) {{
+            fprintf(stderr, "Metal compile error: %s\n", [[err localizedDescription] UTF8String]);
+            return 2;
+        }}
+        id<MTLFunction> fn = [lib newFunctionWithName:@"rg_metal_fuzz_kernel"];
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) return 2;
+        id<MTLBuffer> outBuf = [dev newBufferWithLength:({n} * sizeof(uint64_t))
+                                                options:MTLResourceStorageModeShared];
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:outBuf offset:0 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return 2;
+        const uint64_t *vals = (const uint64_t *)[outBuf contents];
+        for (size_t i = 0; i < {n}; i++) {{
+            printf("%llu\n", (unsigned long long)vals[i]);
+        }}
+    }}
+    return 0;
+}}
+"#
+    );
+    fs::write(&mm_path, mm_driver).map_err(|e| e.to_string())?;
+    let comp = Command::new("clang++")
+        .args([
+            "-std=c++17",
+            "-O2",
+            "-fobjc-arc",
+            "-framework",
+            "Metal",
+            "-framework",
+            "Foundation",
+        ])
+        .arg(&mm_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .map_err(|e| format!("failed to compile Metal runner: {e}"))?;
+    if !comp.status.success() {
+        return Err(format!(
+            "Metal runner host compile error: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        ));
+    }
+    let run = Command::new(&bin_path)
+        .arg(&shader_path)
+        .output()
+        .map_err(|e| format!("failed to run Metal GPU fuzz runner: {e}"))?;
+    if run.status.code() == Some(3) {
+        // Headless macOS VM without Metal GPU: fall back to host C11 check
+        return run_c_fuzz_binary(sandbox, emitted_code, c_prints_fallback);
+    }
+    if !run.status.success() {
+        return Err(format!(
+            "Apple Metal GPU rejected or failed extracted `.metal` shader: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}

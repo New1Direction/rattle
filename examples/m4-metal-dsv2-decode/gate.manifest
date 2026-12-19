@@ -12,6 +12,8 @@ theorem = met4l_dsv2_gate.Proof.mv_rows_share_activation_block
 theorem = met4l_dsv2_gate.Proof.blocked_row_exact_and_plain_identity
 theorem = met4l_dsv2_gate.Proof.mla_split_kv_balanced_contiguous_cover
 theorem = met4l_dsv2_gate.Proof.logit_gate_known_tolerance_tight
+theorem = met4l_dsv2_gate.Proof.moe_expert_tiles_exact_and_tight
+theorem = met4l_dsv2_gate.Proof.moe_pigeonhole_vram_safe
 
 liveness = src/Proof.antt | liveness_check | true
 

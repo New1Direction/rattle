@@ -1,0 +1,7 @@
+{
+  "tasks": 6,
+  "converged": 6,
+  "total_repair_turns": 24,
+  "extracted_and_fuzzed_functions": 23,
+  "fuzz_vectors_per_function": 50
+}

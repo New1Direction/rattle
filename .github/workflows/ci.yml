@@ -1,0 +1,45 @@
+name: Rattle Gate CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Dual-Kernel Gallery, 11 Hole PoCs & Repair/Extraction Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install prebuilt AnTT + Rattle Linux toolchain
+        run: |
+          ./install.sh --no-skills
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install stable Rust toolchain for rattle-gate lint & build
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Lint and compile latest rattle-gate from source
+        working-directory: tools/rattle-gate
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+          cp -f target/release/rattle-gate "$HOME/.local/bin/rattle-gate"
+
+      - name: Run all 11 live Hole PoCs (HOLES.md)
+        run: ./holes/run_pocs.sh
+
+      - name: Verify all 10 spec-locked Proven Gallery primitives (judge + proved kernels)
+        run: ./gallery/verify_all.sh
+
+      - name: Run closed-loop locked-repair & native Rust/C extraction fuzz benchmark
+        run: ./bench/locked-repair/run_eval.sh

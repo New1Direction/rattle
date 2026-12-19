@@ -29,38 +29,41 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod extract;
+mod repair;
+
 #[derive(Debug, Clone)]
-struct Finding {
-    gate: &'static str,
-    code: &'static str,
-    location: String,
-    detail: String,
+pub(crate) struct Finding {
+    pub(crate) gate: &'static str,
+    pub(crate) code: &'static str,
+    pub(crate) location: String,
+    pub(crate) detail: String,
 }
 
 #[derive(Debug, Default, Clone)]
-struct Manifest {
-    theorems: Vec<String>,
-    impl_files: Vec<String>,
-    spec_files: Vec<String>,
-    proof_files: Vec<String>,
-    allow_axioms: Vec<String>,
-    liveness: Vec<LivenessCheck>,
-    custom_mutants: Vec<CustomMutant>,
-    oracle_cmd: Option<String>,
-    oracle_fn: Option<(String, String, String)>,
-    oracle_tol: Option<f64>,
-    oracle_vecs: Vec<String>,
+pub(crate) struct Manifest {
+    pub(crate) theorems: Vec<String>,
+    pub(crate) impl_files: Vec<String>,
+    pub(crate) spec_files: Vec<String>,
+    pub(crate) proof_files: Vec<String>,
+    pub(crate) allow_axioms: Vec<String>,
+    pub(crate) liveness: Vec<LivenessCheck>,
+    pub(crate) custom_mutants: Vec<CustomMutant>,
+    pub(crate) oracle_cmd: Option<String>,
+    pub(crate) oracle_fn: Option<(String, String, String)>,
+    pub(crate) oracle_tol: Option<f64>,
+    pub(crate) oracle_vecs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
-struct LivenessCheck {
+pub(crate) struct LivenessCheck {
     file: String,
     expr_name: String,
     expected: String,
 }
 
 #[derive(Debug, Clone)]
-struct CustomMutant {
+pub(crate) struct CustomMutant {
     label: String,
     rel_file: String,
     find: String,
@@ -88,11 +91,11 @@ struct DiscoveredTheorem {
     unfoldings: Vec<String>,
 }
 
-struct ToolPaths {
-    antt: PathBuf,
-    antt_core: PathBuf,
-    antt_root: Option<PathBuf>,
-    rattle: Option<PathBuf>,
+pub(crate) struct ToolPaths {
+    pub(crate) antt: PathBuf,
+    pub(crate) antt_core: PathBuf,
+    pub(crate) antt_root: Option<PathBuf>,
+    pub(crate) rattle: Option<PathBuf>,
 }
 
 fn usage() {
@@ -102,6 +105,8 @@ fn usage() {
   rattle-gate check [--json] [--allow-axioms A,B] <SPEC.antt> <IMPL.antt|IMPL.rt> [PROOF.antt]
   rattle-gate lock [--out FILE] [--allow-axioms A,B] <PROJECT_DIR>
   rattle-gate oracle [--json] [--cmd CMD] [--tol EPS] <PROJECT_DIR>
+  rattle-gate extract --target rust|c|metal [--word-bits 32|64] [--out FILE] [--verify-fuzz N] <PROJECT_DIR>
+  rattle-gate repair-step [--locked] [--lock-file FILE] <PROJECT_DIR>
   rattle-gate doctor
 
 gates executed by `rattle-gate check`:
@@ -135,6 +140,12 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..]),
         "lock" => cmd_lock(&args[1..]),
         "oracle" => cmd_oracle(&args[1..]),
+        "extract" => extract::cmd_extract(&args[1..]),
+        "repair-step" => repair::cmd_repair_step(&args[1..]),
+        "--version" | "-V" => {
+            println!("rattle-gate {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("rattle-gate: unknown command `{other}`");
             usage();
@@ -207,7 +218,7 @@ fn resolve_antt_root(antt_bin: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_tools() -> Result<ToolPaths, String> {
+pub(crate) fn resolve_tools() -> Result<ToolPaths, String> {
     let antt = find_in_path("antt")
         .ok_or_else(|| "could not find `antt` on PATH (run `./install.sh` first)".to_string())?;
     let antt_core = find_in_path("antt-core").ok_or_else(|| {
@@ -276,7 +287,7 @@ fn cmd_doctor() -> ExitCode {
     }
 }
 
-fn make_temp_dir(tag: &str) -> PathBuf {
+pub(crate) fn make_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -456,7 +467,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
-fn prepare_sandbox(
+pub(crate) fn prepare_sandbox(
     positional: &[String],
     tools: &ToolPaths,
     proj_sandbox: &Path,
@@ -833,7 +844,7 @@ fn collect_source_files(root: &Path, out: &mut Vec<PathBuf>) {
 // Gate 1: Static Misleading-Contract & Parser-Illusion Trap Scanner
 // ============================================================================
 
-fn run_static_trap_scan(
+pub(crate) fn run_static_trap_scan(
     proj_sandbox: &Path,
     manifest: &Manifest,
     findings: &mut Vec<Finding>,
@@ -941,7 +952,7 @@ fn run_static_trap_scan(
     files.len()
 }
 
-fn strip_antt_line_comment(line: &str) -> &str {
+pub(crate) fn strip_antt_line_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     for i in 0..bytes.len().saturating_sub(1) {
         if bytes[i] == b'-' && bytes[i + 1] == b'-' {
@@ -1161,7 +1172,7 @@ fn read_native_extensions(proj_sandbox: &Path) -> Vec<String> {
         .collect()
 }
 
-fn read_project_name(proj_sandbox: &Path) -> String {
+pub(crate) fn read_project_name(proj_sandbox: &Path) -> String {
     let Ok(text) = fs::read_to_string(proj_sandbox.join("antt-project.json")) else {
         return "project".to_string();
     };
@@ -1180,7 +1191,7 @@ fn read_project_name(proj_sandbox: &Path) -> String {
     "project".to_string()
 }
 
-fn run_clean_room_dual_kernel(
+pub(crate) fn run_clean_room_dual_kernel(
     tools: &ToolPaths,
     proj_sandbox: &Path,
     cache_sandbox: &Path,
@@ -1504,7 +1515,7 @@ fn has_value_hypothesis(prefix: &str) -> bool {
 // Gate 3: Premise Vacuity / Proof-of-`⊥` Adversary (`requires ⊢ ⊥`)
 // ============================================================================
 
-fn run_vacuity_adversary(
+pub(crate) fn run_vacuity_adversary(
     tools: &ToolPaths,
     proj_sandbox: &Path,
     manifest: &Manifest,
@@ -1900,7 +1911,7 @@ fn candidate_trivial_bodies(func: &DiscoveredFn, file_text: &str) -> Vec<(String
     bodies
 }
 
-fn run_mutant_adversary(
+pub(crate) fn run_mutant_adversary(
     tools: &ToolPaths,
     proj_sandbox: &Path,
     manifest: &Manifest,
@@ -2212,7 +2223,7 @@ fn synthesize_adversary_proof_file(ptext: &str, extra_unfold: Option<&str>) -> O
 // Gate 5: Computational Liveness / Normal-Form Witness (`antt nf`)
 // ============================================================================
 
-fn run_liveness_gate(
+pub(crate) fn run_liveness_gate(
     tools: &ToolPaths,
     proj_sandbox: &Path,
     cache_sandbox: &Path,
@@ -2311,7 +2322,7 @@ fn run_liveness_gate(
 // Reporting (Human & JSON)
 // ============================================================================
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -2456,15 +2467,15 @@ fn sha256_hex(data: &[u8]) -> String {
 // ============================================================================
 
 #[derive(Debug, Default, Clone)]
-struct SpecLock {
-    project_name: String,
-    native_extensions: Vec<String>,
-    allow_axioms: Vec<String>,
-    spec_files: Vec<(String, String)>,
-    spec_core_digests: Vec<(String, String)>,
-    theorem_core_sigs: Vec<(String, String, String)>,
-    mutants_digest: String,
-    liveness_digest: String,
+pub(crate) struct SpecLock {
+    pub(crate) project_name: String,
+    pub(crate) native_extensions: Vec<String>,
+    pub(crate) allow_axioms: Vec<String>,
+    pub(crate) spec_files: Vec<(String, String)>,
+    pub(crate) spec_core_digests: Vec<(String, String)>,
+    pub(crate) theorem_core_sigs: Vec<(String, String, String)>,
+    pub(crate) mutants_digest: String,
+    pub(crate) liveness_digest: String,
 }
 
 fn spec_files_for_project(proj_sandbox: &Path, manifest: &Manifest) -> Vec<String> {
@@ -2637,7 +2648,7 @@ fn serialize_lock(lock: &SpecLock) -> String {
     )
 }
 
-fn parse_lock_file(path: &Path) -> Result<SpecLock, String> {
+pub(crate) fn parse_lock_file(path: &Path) -> Result<SpecLock, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("cannot read lockfile `{}`: {e}", path.display()))?;
     let mut canonical_body = String::new();
@@ -2893,7 +2904,7 @@ fn cmd_lock(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn load_and_verify_lock_pre(
+pub(crate) fn load_and_verify_lock_pre(
     lock_path: &Path,
     proj_sandbox: &Path,
     manifest: &mut Manifest,
@@ -2993,7 +3004,7 @@ fn load_and_verify_lock_pre(
     Some(lock)
 }
 
-fn verify_lock_post_core(
+pub(crate) fn verify_lock_post_core(
     tools: &ToolPaths,
     proj_sandbox: &Path,
     cache_sandbox: &Path,
@@ -3438,7 +3449,7 @@ fn cmd_oracle(args: &[String]) -> ExitCode {
 }
 
 /// Parses AnTT's printed `x₀ ∷ x₁ ∷ []` (or `[ x₀, x₁ ]`) normal form into individual top-level element strings.
-fn parse_antt_cons_list(nf: &str) -> Vec<String> {
+pub(crate) fn parse_antt_cons_list(nf: &str) -> Vec<String> {
     let s = nf.trim();
     if s == "[]" {
         return Vec::new();
@@ -3506,7 +3517,7 @@ fn strip_outer_parens(mut s: &str) -> &str {
     }
 }
 
-fn normalize_oracle_atom(s: &str) -> String {
+pub(crate) fn normalize_oracle_atom(s: &str) -> String {
     let t = strip_outer_parens(s.trim());
     if t.eq_ignore_ascii_case("none") || t == "std.Option.none" {
         return "none".to_string();
