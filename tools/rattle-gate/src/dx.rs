@@ -767,6 +767,15 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         verify_fuzz
     );
 
+    let has_rustc = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let has_cc = Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
     let mut written: Vec<(String, PathBuf)> = Vec::new();
     for tgt in &targets {
         let ext_suffix = match tgt.as_str() {
@@ -780,6 +789,21 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        let tgt_fuzz = if verify_fuzz == 0 {
+            0
+        } else if ext_suffix == "rs" && !has_rustc {
+            println!(
+                "  [note] `rustc` not found on PATH; emitting `{stem}.rs` without host rustc fuzz binary"
+            );
+            0
+        } else if (ext_suffix == "h" || ext_suffix == "metal") && !has_cc {
+            println!(
+                "  [note] `cc` not found on PATH; emitting `{stem}.{ext_suffix}` without host C fuzz binary"
+            );
+            0
+        } else {
+            verify_fuzz
+        };
         let out_file = out_dir.join(format!("{stem}.{ext_suffix}"));
         let mut ext_args = vec![
             "--skip-check".to_string(),
@@ -790,7 +814,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             "--max-input".to_string(),
             max_input.to_string(),
             "--verify-fuzz".to_string(),
-            verify_fuzz.to_string(),
+            tgt_fuzz.to_string(),
             "--out".to_string(),
             out_file.to_string_lossy().to_string(),
             proj_dir.to_string_lossy().to_string(),
