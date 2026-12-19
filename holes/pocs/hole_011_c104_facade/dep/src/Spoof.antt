@@ -1,0 +1,4 @@
+axiom pub false_ax : ⊥
+
+pub boom : ⊥
+boom = false_ax

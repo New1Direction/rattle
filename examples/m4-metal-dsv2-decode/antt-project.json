@@ -1,0 +1,8 @@
+{
+  "name": "met4l_dsv2_gate",
+  "mounts": {
+    "std": "../../antt/lib",
+    "native": "../../antt/lib/native"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

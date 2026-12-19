@@ -1,0 +1,118 @@
+-- Zero-axiom mechanized proofs for `met4L` DeepSeek-V2-Lite Metal decode kernels.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from met4l_dsv2_gate.Impl use
+    blocked_weight_row, gate_known_tol, m4_decode_oracle_kernel, max_nat, min_nat, mla_chunk,
+    mla_t0, mla_t1, mv_grid_tgs, mv_out_row, pack_q4_u16, q4_dot4_direct, q4_dot4_factored,
+    q4_dot4_factored_scaled, q4_group_idx, unpack_q4_u16
+from met4l_dsv2_gate.Spec use ActQuad, Q4Quad
+
+-- Theorem 1: 16-bit Q4 nibble pack/unpack is an exact bijection on 4-bit codes (`dsv2.metal:17-20, 98-104`)
+pub q4_u16_roundtrip :
+    (c0 c1 c2 c3 : ℕ) → c0 < 16 → c1 < 16 → c2 < 16 → c3 < 16
+    → unpack_q4_u16 (pack_q4_u16 c0 c1 c2 c3) ≡ record { c0 = c0; c1 = c1; c2 = c2; c3 = c3 }
+unfolding pack_q4_u16 unpack_q4_u16
+q4_u16_roundtrip c0 c1 c2 c3 h0 h1 h2 h3 = grind
+
+-- Theorem 2: `dsv2_q4_mv` factored in-place bitmask dot product (`xp_k = x_k * 16^-k` times
+-- `u & (0xf << 4k)`) equals the unfactored dequantized dot product (`dsv2.metal:73-105`)!
+pub q4_factored_dot_exact :
+    (q : Q4Quad) (x : ActQuad) (scale bias : ℕ)
+    → q.c0 < 16 → q.c1 < 16 → q.c2 < 16 → q.c3 < 16
+    → (q4_dot4_factored_scaled (pack_q4_u16 q.c0 q.c1 q.c2 q.c3) x scale bias
+        ≡ 4096 * q4_dot4_direct q x scale bias)
+      × (q4_dot4_factored (pack_q4_u16 q.c0 q.c1 q.c2 q.c3) x scale bias
+        ≡ q4_dot4_direct q x scale bias)
+unfolding q4_dot4_factored q4_dot4_factored_scaled q4_dot4_direct
+q4_factored_dot_exact q x scale bias h0 h1 h2 h3 =
+    let unp = q4_u16_roundtrip q.c0 q.c1 q.c2 q.c3 h0 h1 h2 h3 in
+    (rw unp omega, rw unp grind)
+
+-- Theorem 3: `I % 16 ≡ 0` (the exact `mn_dsv2_metal.mm:352` host guard!) is sufficient to keep every
+-- lane's 16-element vector `[e .. e + 15]` inside ONE 64-element Q4 scale/bias group, even if `I % 64 != 0`!
+pub q4_mv_lane_never_crosses_64_group :
+    (row cols step lane j : ℕ)
+    → cols % 16 ≡ 0 → lane < 32 → j < 16
+    → q4_group_idx row cols step lane j ≡ q4_group_idx row cols step lane 0
+unfolding q4_group_idx
+q4_mv_lane_never_crosses_64_group row cols step lane j hcols hlane hj = grind
+
+-- Theorem 3b (Sharpness witness): Without `cols % 16 ≡ 0` (e.g. `cols = 72`), `row = 1, lane = 3`
+-- DOES straddle two distinct 64-element Q4 scale groups (`120 / 64 = 1` vs `135 / 64 = 2`)!
+pub q4_mv_misaligned_cols_crosses_group :
+    (q4_group_idx 1 72 0 3 0 ≡ 1) × (q4_group_idx 1 72 0 3 15 ≡ 2)
+unfolding q4_group_idx
+q4_mv_misaligned_cols_crosses_group = (refl, refl)
+
+-- Theorem 4: `dsv2_q4_mv` `(tg, sg, r)` output-row bijection & block-boundary safety (`dsv2.metal:122-128`)
+pub mv_simdgroup_bijection :
+    (tg sg r : ℕ) → sg < 2 → r < 4
+    → ((mv_out_row tg sg r / 8 ≡ tg)
+      × ((mv_out_row tg sg r / 4) % 2 ≡ sg)
+      × (mv_out_row tg sg r % 4 ≡ r))
+unfolding mv_out_row
+mv_simdgroup_bijection tg sg r hsg hr = (grind, grind, grind)
+
+-- Theorem 4b: `mv_grid_tgs` (`cdiv(O, 8)` in `mn_dsv2_metal.mm:357`) covers all rows with < 8 slack
+pub mv_grid_covers_and_is_tight :
+    (o out_rows : ℕ) → o < out_rows
+    → (o / 8 < mv_grid_tgs out_rows) × (mv_grid_tgs out_rows * 8 < out_rows + 8)
+unfolding mv_grid_tgs
+mv_grid_covers_and_is_tight o out_rows ho = (grind, grind)
+
+-- Theorem 5: Because `mn_dsv2_metal.mm:352` enforces `blk % 4 ≡ 0`, all `MV_R = 4` rows computed by one
+-- SIMDgroup at `o0 = (tg * 2 + sg) * 4` share the EXACT same activation block `b = o0 / blk`!
+pub mv_rows_share_activation_block :
+    (tg sg r blk : ℕ) → 0 < blk → blk % 4 ≡ 0 → sg < 2 → r < 4
+    → mv_out_row tg sg r / blk ≡ mv_out_row tg sg 0 / blk
+unfolding mv_out_row
+mv_rows_share_activation_block tg sg r blk hblk hmod hsg hr = grind
+
+-- Theorem 6: Blocked QKV / MoE weight-row addressing (`dsv2.metal:23, 36-37, 126`) maps `(b, r < blk)`
+-- exactly to `b * blk_rows + blk_off + r` and degenerates to identity `o` for plain matmuls (`blk = O, blk_off = 0`).
+pub blocked_row_exact_and_plain_identity :
+    (b r o out_rows blk blk_rows blk_off : ℕ) → r < blk → o < out_rows
+    → (blocked_weight_row (b * blk + r) blk blk_rows blk_off ≡ b * blk_rows + blk_off + r)
+      × (blocked_weight_row o out_rows blk_rows 0 ≡ o)
+unfolding blocked_weight_row
+blocked_row_exact_and_plain_identity b r o out_rows blk blk_rows blk_off hr ho = (grind, grind)
+
+-- Theorem 7: `dsv2_mla_attn` Split-KV slices form an ordered, contiguous, load-balanced cover of `[0 .. P)` (`dsv2.metal:376-377`).
+-- Note: `mla_chunk p splits * splits < p + splits` was added after `rattle-gate` caught `mla_chunk p _ = p` (`identity__a0`)
+-- putting 100% of KV work onto slice 0 while leaving slices `1 .. splits-1` idle!
+pub mla_split_kv_balanced_contiguous_cover :
+    (p splits s : ℕ) → 0 < p → 0 < splits
+    → (mla_t0 p splits 0 ≡ 0)
+      × (mla_t0 p splits s ≤ mla_t1 p splits s)
+      × (mla_t1 p splits s ≤ p)
+      × (mla_t1 p splits s ≡ mla_t0 p splits (s + 1))
+      × (mla_t0 p splits splits ≡ p)
+      × (mla_chunk p splits * splits < p + splits)
+unfolding mla_t0 mla_t1 mla_chunk min_nat
+mla_split_kv_balanced_contiguous_cover p splits s hp hs = (grind, grind, grind, grind, grind, grind)
+
+-- Theorem 8: `dsv2_logit_gate.sh` `TOL_RULE=known` dominates both `dsv2_q4_mv` and `--mv-off` (`dsv2_q4_mm`)
+-- reduction-order deviations and tightly equals one of the two verified Metal reduction paths
+pub logit_gate_known_tolerance_tight :
+    (dev_base dev_mvoff cand : ℕ)
+    → (dev_base ≤ gate_known_tol dev_base dev_mvoff)
+      × (dev_mvoff ≤ gate_known_tol dev_base dev_mvoff)
+      × (cand ≤ dev_base → cand ≤ gate_known_tol dev_base dev_mvoff)
+      × (cand ≤ dev_mvoff → cand ≤ gate_known_tol dev_base dev_mvoff)
+unfolding gate_known_tol max_nat
+logit_gate_known_tolerance_tight dev_base dev_mvoff cand = (grind, grind, λ h1. grind, λ h2. grind)
+
+abbrev list_eq : List ℕ → List ℕ → Bool
+list_eq [] [] = true
+list_eq (a ∷ xs) (b ∷ ys) = eqb a b && list_eq xs ys
+list_eq _ _ = false
+
+unfoldable pub liveness_check : Bool
+unfolding m4_decode_oracle_kernel pack_q4_u16 unpack_q4_u16 q4_dot4_factored q4_dot4_factored_scaled q4_group_idx blocked_weight_row mla_t0 mla_t1 mla_chunk min_nat
+liveness_check =
+    -- DeepSeek-V2-Lite hidden_size = 2048, kv_lora_rank = 512, ctx = 128
+    list_eq (m4_decode_oracle_kernel 3 7 11 15 2 4 6 8 5 3 1 2048 2 10 8 128)
+      [ 64371, 1160, 32, 34, 64, 96 ]

@@ -1,0 +1,32 @@
+-- Formal specification of `met4L` DeepSeek-V2-Lite Metal decode kernels (`kernels/dsv2.metal`,
+-- `src/metal/mn_dsv2_metal.mm`, and `scripts/dsv2_logit_gate.sh`).
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from std.Path use ◌≡◌
+
+-- 4-bit unsigned Q4 weight tuple packed into one `ushort` (`kernels/dsv2.metal:98-104`).
+pub record Q4Quad : Type 0 where
+  pub c0 : ℕ
+  pub c1 : ℕ
+  pub c2 : ℕ
+  pub c3 : ℕ
+
+abbrev pub ValidQ4Quad : Q4Quad → Type 0
+ValidQ4Quad q = (q.c0 < 16) × (q.c1 < 16) × (q.c2 < 16) × (q.c3 < 16)
+
+-- 4-element activation slice for one `float4` lane load (`kernels/dsv2.metal:89-95`).
+pub record ActQuad : Type 0 where
+  pub x0 : ℕ
+  pub x1 : ℕ
+  pub x2 : ℕ
+  pub x3 : ℕ
+
+-- Host launch preconditions enforced by `mn_dsv2_metal.mm:352` for `dsv2_q4_mv`.
+abbrev pub ValidMvShape : (cols rows blk : ℕ) → Type 0
+ValidMvShape cols rows blk =
+    (0 < cols) × (cols % 16 ≡ 0)
+    × (0 < rows) × (rows % 4 ≡ 0)
+    × (0 < blk) × (blk % 4 ≡ 0)
+
+-- Split-KV MLA attention slice parameters (`kernels/dsv2.metal:374-377`).
+abbrev pub ValidMlaSplit : (cached_len splits : ℕ) → Type 0
+ValidMlaSplit cached_len splits = (0 < cached_len) × (0 < splits)

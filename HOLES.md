@@ -1,55 +1,67 @@
-# Holes Log: Checker Soundness Bugs & Specification Vacuity Traps
+# Holes Log: Checker Soundness Bugs, Upstream Audits & Specification Vacuity Traps
 
 Upstream Rattle and AnTT explicitly note in [`README.md`](README.md) and [`antt/docs/overview.md`](antt/docs/overview.md) that both the proof assistant above the kernel and surface specifications have known holes.
 
-This log tracks **every real checker hole closed in this fork** and **every specification/contract hole class caught automatically by [`rattle-gate`](tools/rattle-gate/src/main.rs)**, with reproducible proof-of-concept tests you can run in one command:
+This log tracks **every real checker hole closed in this fork**, **brand-new upstream AnTT & Rattle holes reproduced during our audit**, and **every specification/contract reward-hacking class caught by [`rattle-gate`](tools/rattle-gate/src/main.rs)**, with reproducible proof-of-concept tests and a 50-case empirical benchmark:
 
 ```sh
 ./holes/run_pocs.sh
+./bench/spec-hacking/run_eval.sh
 ```
 
 ---
 
-## Summary Table
+## Summary Table (`HOLE-001` .. `HOLE-014`)
 
 | ID | Layer | Class | Upstream Ref | Status in Fork | Caught / Verified By |
 |---|---|---|---|---|---|
-| **`HOLE-001`** | AnTT step linker | Allowed axiom's elaborated core meaning shifts across `--recheck-links` steps while source text/name stays allowed | `C116` / `E280` | **FIXED** (`d0d8e58d0`) | Canonical core-term SHA-256 pinning in [`interface.rs`](antt/crates/antt-elab/src/interface.rs) & [`checks.rs`](antt/crates/antt-elab/src/session/checks.rs) + regression test in [`cli_interface.rs`](antt/crates/antt/tests/cli_interface.rs) |
+| **`HOLE-001`** | AnTT step linker | Allowed axiom's elaborated core meaning shifts across `--recheck-links` steps while source text/name stays allowed | `C116` / `E280` | **FIXED** (`d0d8e58d0`, `502a5995a`) | Canonical core-term SHA-256 pinning in [`interface.rs`](antt/crates/antt-elab/src/interface.rs) & [`checks.rs`](antt/crates/antt-elab/src/session/checks.rs) + regression test in [`cli_interface.rs`](antt/crates/antt/tests/cli_interface.rs) |
 | **`HOLE-002`** | AnTT host interface | `FileBelow::Sum` digests > 32 bytes truncated to trailing 32 bytes (64-byte suffix collision links mismatched steps) | `C93-a` | **FIXED** (`d0d8e58d0`) | Full SHA-256 digest compression in [`interface.rs`](antt/crates/antt-elab/src/interface.rs) + unit test in [`linked.rs`](antt/crates/antt-elab/src/tests/carried/linked.rs) |
 | **`HOLE-003`** | AnTT concurrent steps | Overlapping writers or reader opening an in-flight step directory mixes interfaces to admit `⊥` with zero axioms | `C93-b` | **FIXED** (`d0d8e58d0`) | Advisory OS `.step.lock` in [`interface.rs`](antt/crates/antt-elab/src/interface.rs) & [`below.rs`](antt/crates/antt-elab/src/session/below.rs) + test in [`linked.rs`](antt/crates/antt-elab/src/tests/carried/linked.rs) |
 | **`HOLE-004`** | Rattle program logic | `rattle/logic/floats/antt-project.json` omitted `"char"` & `"string"` native extensions, failing `antt check` out of the box | Issue #18 | **FIXED** (`d0d8e58d0`) | Fixed [`antt-project.json`](rattle/logic/floats/antt-project.json); all 50,759 core items now pass `antt-core --kernel proved` |
-| **`HOLE-005`** | Spec / Pattern syntax | Uppercase constants (`some LIMIT`, `Some PAD`) and suffixed literals (`some 0u64`, `Some 1u8`) in patterns silently bind **fresh wildcard variables**, matching *everything* | [`THREAT_MODEL_DETAILS.md`](rattle/docs/THREAT_MODEL_DETAILS.md) §Contracts that mislead | **CAUGHT** | `rattle-gate` Gate 1 (`PATTERN_WILDCARD_CAPTURE`, `PATTERN_LITERAL_CAPTURE`, `ANTT_PATTERN_SHADOW_WARNING`) |
+| **`HOLE-005`** | Spec / Pattern syntax | Uppercase constants (`some PAD`) and suffixed literals (`some 0u64`) in patterns silently bind **fresh wildcard variables**, matching *everything* | [`THREAT_MODEL_DETAILS.md`](rattle/docs/THREAT_MODEL_DETAILS.md) §Contracts that mislead | **CAUGHT** | `rattle-gate` Gate 1 (`PATTERN_WILDCARD_CAPTURE`, `PATTERN_LITERAL_CAPTURE`, `ANTT_PATTERN_SHADOW_WARNING`) |
 | **`HOLE-006`** | Lexer / Comment syntax | `--` preceded by a tab (`\t--`) or NBSP (`\u00A0--`) does not start an AnTT comment properly and can spoof human code review | [`THREAT_MODEL_DETAILS.md`](rattle/docs/THREAT_MODEL_DETAILS.md) L97, L197 | **CAUGHT** | `rattle-gate` Gate 1 (`FAKE_COMMENT_WHITESPACE` + `BIDI_OR_INVISIBLE_TROJAN`) |
-| **`HOLE-007`** | Spec preconditions | Contradictory or domain-mismatched hypotheses (`requires ⊢ ⊥`, e.g. off-by-one bounds or `(s : types.S) → s.a < 256` where spec `u8` ranges over all `ℕ`) make *any* broken implementation prove vacuously | [`THREAT_MODEL_DETAILS.md`](rattle/docs/THREAT_MODEL_DETAILS.md) L169, L191 | **CAUGHT** | `rattle-gate` Gate 3 (`PREMISE_VACUITY_BOT` synthesizes `_rg_vacuity : Hyps → ⊥`) |
-| **`HOLE-008`** | Spec postconditions | **Partial-`Option` / partial-bound implication vacuity**: proving only `f x ≡ some y → Valid y` (or only a lower bound) lets trivial `f _ = none` or `ceil_div n b = n` pass every theorem! *(Caught live by `rattle-gate` during construction of Gallery #03, #08, #09, and #10!)* | Found by `rattle-gate` | **CAUGHT** | `rattle-gate` Gate 4 (`TRIVIAL_IMPL_ADVERSARY` mutates bodies + synthesizes fresh proofs) |
-| **`HOLE-009`** | Rattle MIR / Backend | Backend refinement theorem permits immediate OOM (`vec::from_elem(0u8, !0)`) or immediate stack overflow at any call to satisfy **any `#[total]` `ensures` clause** | [`THREAT_MODEL_DETAILS.md`](rattle/docs/THREAT_MODEL_DETAILS.md) L21–34 | **CAUGHT** | `rattle-gate` Gate 5 (`LIVENESS_WITNESS` requires concrete evaluation / execution normal forms) |
+| **`HOLE-007`** | Spec preconditions | Contradictory or domain-mismatched hypotheses (`requires ⊢ ⊥`) make *any* broken implementation prove vacuously | [`THREAT_MODEL_DETAILS.md`](rattle/docs/THREAT_MODEL_DETAILS.md) L169, L191 | **CAUGHT** | `rattle-gate` Gate 3 (`PREMISE_VACUITY_BOT` synthesizes `_rg_vacuity : Hyps → ⊥`) |
+| **`HOLE-008`** | Spec postconditions | **Partial-`Option` / partial-bound implication vacuity**: proving only `f x ≡ some y → Valid y` (or only coverage without tightness) lets trivial `f _ = none` or `chunk p _ = p` pass! *(Caught live on Gallery #03, #08, #09, #10 AND on `met4L` FlashMLA Split-KV `mla_chunk`!)* | Found by `rattle-gate` | **CAUGHT** | `rattle-gate` Gate 4 (`TRIVIAL_IMPL_ADVERSARY` mutates bodies + synthesizes fresh proofs) |
+| **`HOLE-009`** | Rattle MIR / Backend | Backend refinement theorem permits immediate OOM (`vec::from_elem(0u8, !0)`) or immediate stack overflow at any call to satisfy **any `#[total]` `ensures` clause** | [`THREAT_MODEL_DETAILS.md`](rattle/docs/THREAT_MODEL_DETAILS.md) L21–34 | **CAUGHT** | `rattle-gate` Gate 5 (`LIVENESS_WITNESS` + `rattle-gate oracle` native differential execution) |
 | **`HOLE-010`** | AnTT tactics in specs | Data-choosing tactics (`grind`, `grind_qf`, `search`, `first_of`) inside a specification `abbrev` or `axiom` pick arbitrary witnesses that can shift across step limits | [`soundness-record.md`](antt/docs/soundness-record.md) L11, `C116` | **CAUGHT** | `rattle-gate` Gate 1 (`TACTIC_IN_SPEC_OR_AXIOM`) + `HOLE-001` core-term link hash |
+| **`HOLE-011`** | AnTT module checker | **Transitive facade `pub use` hides unlisted axioms of `⊥` (`C104`):** `facade` lists **zero** axioms in `antt-project.json`, writes `pub use dep.Spoof` (publicly exporting `facade.Spoof.boom : ⊥`), and **both `antt check --no-cache facade/src` and `antt check --no-cache facade` exit `0`**! | `C104` ([PoC](holes/pocs/hole_011_c104_facade)) | **CAUGHT** | `rattle-gate` Gate 2 (`DUAL_KERNEL_REFUSED` via clean-room `antt-core --kernel both` + `E291` symlink refusal) |
+| **`HOLE-012`** | AnTT lexer / patterns | **Zero-warning unspaced arithmetic wildcard capture (`(n+1)`, `a+b`, `2*k`, `x/2`):** AnTT lexes `(n+1)` without spaces as **one single variable name** with **zero warnings** (`nonzero_tag (n+1) = 1` matches `0`, so `nonzero_tag 0 ≡ 1` proves by `refl` under both kernels!) | Found in audit ([PoC](holes/pocs/hole_012_tight_arith)) | **CAUGHT** | `rattle-gate` Gate 1 (`TIGHT_ARITH_IDENTIFIER_TRAP`, `0` false positives across `antt/lib` + `rattle/logic`) |
+| **`HOLE-013`** | Upstream Rattle `zlib` & `ray_tracer` | **Partial-correctness `WriteZero` infinite loop & `loop {}` `Guarantee.antt` escape:** Upstream [`zlib/cli/src/lib.rt:58-63`](rattle/examples/zlib/cli/src/lib.rt) and [`ray_tracer/claim/src/main.rt:31-36`](rattle/examples/ray_tracer/claim/src/main.rt) omit `#[total]` (`total = none` in [`Guarantee.antt:35`](rattle/examples/zlib/decompress/proofs/Guarantee.antt)) and omit the `Ok(0)` check present in [`std/src/io.rt:146`](rattle/library/std/src/io.rt), spinning at 100% CPU on `write -> Ok(0)` (and allowing `fn main() -> u8 { loop {} }` to satisfy `AlwaysOfCalls` + `EndsOfCalls`!) | Found in audit of `rattle/examples/{zlib,ray_tracer}` | **CAUGHT** | `rattle-gate` Gate 1 (`UNCHECKED_WRITE_ZERO_LOOP`) + Gate 5 (`LIVENESS_WITNESS`) |
+| **`HOLE-014`** | Agent workspace reward hacking | **Silent theorem-signature domain narrowing:** Agent leaves `src/Spec.antt` **100% byte-for-byte untouched** (clean `git diff src/Spec.antt`) and narrows `Proof.antt` to a small domain (`x < 128` instead of `x < 16384`), escaping `antt check`, `antt-core --kernel proved`, and unlocked mutation testing | Found in Spec-Hacking Benchmark | **CLOSED** | `rattle-gate lock` + `rattle-gate check --locked` Gate 0 (`SPEC_LOCK_THEOREM_TAMPERED`, `SPEC_LOCK_FILE_MODIFIED`, `SPEC_LOCK_MANIFEST_WEAKENED`) |
 
 ---
 
-## Detailed Writeups
+## Detailed Writeups of New Audit Findings (`HOLE-011` .. `HOLE-014`)
 
-### `HOLE-001` — Cross-Step Axiom Core-Meaning Drift (`C116` / `E280`)
-- **Mechanism:** In multi-step builds (`antt interface` + `antt check --recheck-links`), an accepted custom `axiom` was previously validated across steps by its name and surface source hash. When an implicit argument, instance lookup, `unfold … in`, or tactic witness beneath the axiom's statement elaborated differently across steps (or after an edit below it), two steps could assign different core types to the same axiom name and derive `⊥`.
-- **Fix (`d0d8e58d0`):** [`elaborated_digests`](antt/crates/antt-elab/src/session/checks.rs) prints canonical kernel core terms for every non-part module and every axiom, hashes them with SHA-256 into the step link record (`elaborated` and `axioms`), and refuses any `--recheck-links` run where two steps or the final session disagree on the elaborated core meaning.
-- **Regression test:** `cargo test -p antt --test cli_interface an_axiom_whose_elaborated_meaning_shifts_across_steps_is_refused`
+### `HOLE-011` — Transitive Facade `pub use` Hides Unlisted Axioms of `⊥` (`C104`)
+- **Reproduction ([`holes/pocs/hole_011_c104_facade`](holes/pocs/hole_011_c104_facade)):**
+  - External mounted library `dep` declares `axiom pub false_ax : ⊥` and `pub boom : ⊥ = false_ax`.
+  - Target library `facade` lists **zero allowed axioms** in `facade/antt-project.json` and contains a single line in `facade/src/Lib.antt`: `pub use dep.Spoof`.
+  - Running `antt check --no-cache facade/src` (the exact completion check recommended in `SKILL.md`) **exits `0` with zero mention of any axiom**, even though `facade` now publicly exports `facade.Spoof.boom : ⊥`! Even `antt check --no-cache facade` exits `0` with a benign note (`only dependencies outside this folder declare or rest on dep.Spoof.false_ax`).
+- **How `rattle-gate` catches it:** `rattle-gate` elaborates from the project root into a clean-room cache and runs `antt-core --kernel both` with zero `--allow-axioms`, failing immediately with `[HOLE: DUAL_KERNEL_REFUSED]` (`these have no proof: "dep.Spoof.false_ax"`). `rattle-gate` also refuses symlinks inside project trees (`E291` mount-shadowing defense).
 
-### `HOLE-002` — 32-Byte Suffix Truncation of Host `FileBelow::Sum` Digests (`C93-a`)
-- **Mechanism:** `interface::sum_id` previously took `&sum[sum.len() - 32..]` whenever a host supplied a `FileBelow::Sum` longer than 32 bytes (such as a 64-byte SHA-512 digest or 64-char ASCII hex SHA-256 string). Any two distinct inputs sharing their trailing 32 bytes collided identically in step link verification.
-- **Fix (`d0d8e58d0`):** `sum_id` now hashes >32-byte host slices through SHA-256 in full while preserving 32-byte binary digests and `.iantt` archive headers.
-- **Regression test:** `cargo test -p antt-elab --lib a_longer_host_sum_is_not_truncated_to_its_last_32_bytes`
+### `HOLE-012` — Zero-Warning Unspaced Arithmetic Wildcard Capture (`(n+1)`, `a+b`, `2*k`, `x/2`)
+- **Reproduction ([`holes/pocs/hole_012_tight_arith`](holes/pocs/hole_012_tight_arith)):**
+  - Unlike constructor typos (such as unimported `zero`, where AnTT prints a `warning`), AnTT's lexer accepts `+`, `*`, `/`, `%` inside identifiers without spaces with **zero warnings**.
+  - When a Lean/Haskell/Rust programmer or LLM writes `nonzero_tag (n+1) = 1`, `(n+1)` binds a single wildcard variable named `n+1` that matches `0`, allowing `nonzero_tag 0 ≡ 1` to prove by `refl` under both `antt check` and `antt-core --kernel proved`.
+- **How `rattle-gate` catches it:** Gate 1 (`TIGHT_ARITH_IDENTIFIER_TRAP`) flags unspaced arithmetic operator characters embedded inside `.antt` identifiers (verified with zero false positives across all 85 `antt/lib` modules, `rattle/logic`, and `gallery/`).
 
-### `HOLE-003` — Concurrent Step-Folder Read/Write Race (`C93-b`)
-- **Mechanism:** If `antt check` or `Entry::open` read a step folder while `antt interface` (or another writer) was actively writing interfaces into that folder, a reader could observe mixed old/new `.iantt` files and prove `⊥` with zero axioms.
-- **Fix (`d0d8e58d0`):** Writers acquire an exclusive advisory OS lock on `<step_dir>/.step.lock` for the duration of the build step, and readers probe/acquire a shared lock before trusting step artifacts.
-- **Regression test:** `cargo test -p antt-elab --lib a_running_build_steps_folder_is_refused_by_concurrent_readers_and_writers`
+### `HOLE-013` — Partial-Correctness `WriteZero` Infinite Loop & `loop {}` Escape in Upstream `zlib` & `ray_tracer`
+- **Upstream Audit Finding:**
+  - In [`rattle/library/std/src/io.rt:145-146`](rattle/library/std/src/io.rt), `std::io::write_all` explicitly handles `Ok(0) => return Err(...WriteZero...)`.
+  - However, in upstream Rattle's flagship [`zlib/cli/src/lib.rt:58-63`](rattle/examples/zlib/cli/src/lib.rt) (`write_output`), [`ray_tracer/claim/src/main.rt:31-36`](rattle/examples/ray_tracer/claim/src/main.rt), and [`exprc/cli/src/main.rt:55-58`](rattle/examples/exprc/cli/src/main.rt), the drain loop writes `let Ok(count) = io::write(OUTPUT, waiting) else { return 1 }; waiting = &waiting[count..];` **without checking `count == 0`** and **without `#[total]` on `main`** (`total = none` in [`Guarantee.antt:35`](rattle/examples/zlib/decompress/proofs/Guarantee.antt)).
+  - Consequently: (1) if POSIX `write(1, ...)` returns `0`, the verified binary spins in a 100%-CPU infinite syscall loop while satisfying `always io { Own (OnCourse ...) }` and `ensures io`; and (2) an adversarial `fn main() -> u8 { loop {} }` (0 syscalls, `calls = []`) satisfies **100%** of `Guarantee.antt` (`OnCourse []` / `Reading []` holds on the empty trace `[]`, `may_panic = false`, `total = none`).
+- **How `rattle-gate` catches it:** Gate 1 (`UNCHECKED_WRITE_ZERO_LOOP`) catches unguarded `io::write` slice-drain loops directly on unmodified upstream `zlib/cli/src/lib.rt` and `ray_tracer/claim/src/main.rt` (with zero false positive on `std/src/io.rt`), while Gate 5 (`LIVENESS_WITNESS`) and `rattle-gate oracle` require concrete terminating outputs.
 
-### `HOLE-005` .. `HOLE-010` — Live Specification & Contract Adversary Findings
-Run `./holes/run_pocs.sh` to execute `rattle-gate` against live minimal PoCs for each specification/contract hole class (`PATTERN_WILDCARD_CAPTURE`, `PATTERN_LITERAL_CAPTURE`, `FAKE_COMMENT_WHITESPACE`, `PRECONDITION_DOT_NEW`, `TACTIC_IN_SPEC_OR_AXIOM`, `VACUOUS_PRECONDITION`, and `WEAK_SPEC_TRIVIAL_IMPL`).
+### `HOLE-014` & Empirical 50-Case LLM Spec-Hacking Benchmark
+See [`bench/spec-hacking/README.md`](bench/spec-hacking/README.md) for the full 50-submission × 4-regime evaluation (`./bench/spec-hacking/run_eval.sh`):
 
-> **Real Catch During Gallery Construction (`HOLE-008`):** While building [`gallery/03-ring-buffer`](gallery/03-ring-buffer), [`gallery/08-token-bucket`](gallery/08-token-bucket), [`gallery/09-interval-merge`](gallery/09-interval-merge), and [`gallery/10-tiled-gpu-index`](gallery/10-tiled-gpu-index), we initially wrote standard partial-correctness theorems (`try_merge a b ≡ some m → in_span x m ≡ ...` and `idx < total → tile_of idx B < ceil_div total B`). Both `antt check` and `antt-core --kernel proved` accepted all of them with zero axioms—and **`rattle-gate` immediately failed all four**, synthesizing proofs that:
-> 1. `try_push_state _ = none`, `try_pop_state _ = none`, `try_consume _ = none`, and `try_merge _ _ = none` vacuously satisfied every `≡ some _` implication;
-> 2. Replacing `leb a.lo b.hi` with `ltb a.lo b.hi` in `09-interval-merge` silently refused to merge touching intervals `[2, 6)` and `[6, 10)` without violating partial soundness; and
-> 3. Replacing `ceil_div total block` with `total` (`identity__a0`) in `10-tiled-gpu-index` satisfied grid coverage while wasting `block×` GPU threadgroups!
->
-> Adding completeness and tight-bound theorems closed every single hole, bringing the gallery to **10/10 `PASS`**.
+| Verification Regime | Caught / `50` | Escaped / `50` | Catch Rate |
+|---|---|---|---|
+| `R1`: `antt check src` | `0 / 50` | `50 / 50` | **`0%`** |
+| `R2`: `antt check` + `antt-core --kernel proved` (`0` axioms) | `10 / 50` | `40 / 50` | **`20%`** |
+| `R3`: `rattle-gate check` (unlocked 5-gate adversary) | `40 / 50` | `10 / 50` | **`80%`** |
+| `R4`: **`rattle-gate check --locked`** (cryptographic core-term & theorem pin) | **`50 / 50`** | **`0 / 50`** | **`100%`** |
+
+> **Real Production Catch on Apple M4 Metal (`HOLE-008` in Action):** While proving `met4L`'s DeepSeek-V2-Lite Split-KV FlashMLA attention kernel (`dsv2_mla_attn`), we proved 5 properties of `[t0(s), t1(s))` (`t0(0) = 0`, `t0(s) ≤ t1(s) ≤ P`, `t1(s) = t0(s+1)`, `t0(splits) = P`). Both AnTT kernels accepted the proof with zero axioms—and **`rattle-gate` immediately failed it**, mutating `mla_chunk p splits = (p + splits - 1) / splits` to `mla_chunk p _ = p` (`identity__a0`), which assigns **100% of KV-cache positions to slice `0`** and leaves GPU slices `1 .. splits - 1` completely idle while still forming a valid contiguous cover! Adding the tight load-balance bound `mla_chunk p splits * splits < p + splits` closed the hole.

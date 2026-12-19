@@ -1,0 +1,7 @@
+{
+  "name": "facade",
+  "mounts": {
+    "std": "../../../../antt/lib",
+    "dep": "../dep"
+  }
+}

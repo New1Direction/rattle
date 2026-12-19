@@ -1,0 +1,7 @@
+{
+  "name": "dep",
+  "mounts": {
+    "std": "../../../../antt/lib"
+  },
+  "axioms": ["dep.Spoof.false_ax"]
+}

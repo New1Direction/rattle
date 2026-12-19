@@ -1,0 +1,74 @@
+spec_file = src/Spec.antt
+impl_file = src/Impl.antt
+proof_file = src/Proof.antt
+
+theorem = met4l_dsv2_gate.Proof.q4_u16_roundtrip
+theorem = met4l_dsv2_gate.Proof.q4_factored_dot_exact
+theorem = met4l_dsv2_gate.Proof.q4_mv_lane_never_crosses_64_group
+theorem = met4l_dsv2_gate.Proof.q4_mv_misaligned_cols_crosses_group
+theorem = met4l_dsv2_gate.Proof.mv_simdgroup_bijection
+theorem = met4l_dsv2_gate.Proof.mv_grid_covers_and_is_tight
+theorem = met4l_dsv2_gate.Proof.mv_rows_share_activation_block
+theorem = met4l_dsv2_gate.Proof.blocked_row_exact_and_plain_identity
+theorem = met4l_dsv2_gate.Proof.mla_split_kv_balanced_contiguous_cover
+theorem = met4l_dsv2_gate.Proof.logit_gate_known_tolerance_tight
+
+liveness = src/Proof.antt | liveness_check | true
+
+# Apple M4 Metal GPU Differential Oracle (`rattle-gate oracle`) — 52 DeepSeek-V2-Lite edge vectors
+oracle_cmd = ./oracle/m4_metal_oracle
+oracle_fn = met4l_dsv2_gate.Impl | m4_decode_oracle_kernel | List ℕ
+
+# Vector format: c0 c1 c2 c3 x0 x1 x2 x3 scale bias row cols lane o blk cached_len
+oracle_vec = 0 0 0 0 0 0 0 0 1 0 0 2048 0 0 4 1
+oracle_vec = 15 15 15 15 1 1 1 1 1 0 0 2048 0 0 4 1
+oracle_vec = 15 15 15 15 10 20 30 40 7 3 0 2048 31 3 4 16
+oracle_vec = 3 7 11 15 2 4 6 8 5 3 1 2048 2 10 8 128
+oracle_vec = 1 2 3 4 100 200 300 400 9 5 2 2048 3 15 8 1024
+oracle_vec = 15 0 15 0 33 17 99 1 12 4 0 1408 0 0 32 128
+oracle_vec = 0 15 0 15 1 99 17 33 12 4 1 1408 1 31 32 128
+oracle_vec = 8 4 2 1 16 32 64 128 3 11 3 1408 7 32 32 129
+oracle_vec = 1 2 4 8 128 64 32 16 11 3 5 1408 15 63 32 255
+oracle_vec = 9 6 5 10 7 13 19 23 17 2 0 10944 0 0 64 1024
+oracle_vec = 10 5 6 9 23 19 13 7 2 17 1 10944 31 64 64 1025
+oracle_vec = 14 13 12 11 50 60 70 80 4 9 2 10944 16 127 64 4096
+oracle_vec = 11 12 13 14 80 70 60 50 9 4 4 512 0 0 16 15
+oracle_vec = 7 7 7 7 25 25 25 25 6 1 7 512 1 15 16 16
+oracle_vec = 0 1 2 3 5 10 15 20 8 0 8 512 2 16 16 17
+oracle_vec = 3 2 1 0 20 15 10 5 0 8 9 512 3 31 16 18
+oracle_vec = 5 10 5 10 11 22 33 44 13 7 1 80 0 0 4 3
+oracle_vec = 10 5 10 5 44 33 22 11 7 13 1 80 1 1 4 4
+oracle_vec = 12 3 9 6 9 18 27 36 15 2 1 80 2 2 4 5
+oracle_vec = 6 9 3 12 36 27 18 9 2 15 1 80 3 3 4 6
+oracle_vec = 15 1 14 2 3 6 9 12 19 1 3 80 4 4 4 7
+oracle_vec = 2 14 1 15 12 9 6 3 1 19 5 80 0 7 8 9
+oracle_vec = 4 8 12 15 2 3 5 7 21 6 7 80 1 8 8 10
+oracle_vec = 15 12 8 4 7 5 3 2 6 21 9 80 2 9 8 11
+oracle_vec = 1 1 1 1 255 255 255 255 16 16 0 64 3 12 12 63
+oracle_vec = 2 2 2 2 127 128 129 130 14 5 1 64 0 13 12 64
+oracle_vec = 3 3 3 3 130 129 128 127 5 14 2 64 1 23 12 65
+oracle_vec = 4 4 4 4 64 32 16 8 10 10 3 64 2 24 12 127
+oracle_vec = 5 5 5 5 8 16 32 64 1 100 4 64 3 35 12 128
+oracle_vec = 6 6 6 6 99 88 77 66 3 0 10 2048 4 100 20 511
+oracle_vec = 8 8 8 8 66 77 88 99 0 3 11 2048 5 101 20 512
+oracle_vec = 9 9 9 9 12 34 56 78 7 7 12 2048 6 119 20 513
+oracle_vec = 10 10 10 10 78 56 34 12 8 2 13 2048 7 120 20 2047
+oracle_vec = 11 11 11 11 45 54 63 72 9 1 14 2048 8 139 20 2048
+oracle_vec = 12 12 12 12 72 63 54 45 4 12 15 2048 9 140 20 2049
+oracle_vec = 13 13 13 13 19 29 39 49 11 8 16 2048 10 255 256 3000
+oracle_vec = 14 14 14 14 49 39 29 19 8 11 17 2048 11 256 256 4000
+oracle_vec = 0 5 10 15 101 102 103 104 6 4 18 2048 12 511 256 4095
+oracle_vec = 15 10 5 0 104 103 102 101 4 6 19 2048 13 512 256 4096
+oracle_vec = 1 3 7 15 17 34 51 68 12 9 20 2048 14 0 512 8192
+oracle_vec = 15 7 3 1 68 51 34 17 9 12 21 2048 15 511 512 8193
+oracle_vec = 2 5 8 11 13 26 39 52 15 3 22 2048 16 512 512 16384
+oracle_vec = 11 8 5 2 52 39 26 13 3 15 23 2048 17 1023 512 2
+oracle_vec = 0 15 15 0 500 0 0 500 5 5 24 2048 18 1024 512 7
+oracle_vec = 15 0 0 15 0 500 500 0 5 5 25 2048 19 2047 2048 13
+oracle_vec = 7 8 7 8 42 42 42 42 10 1 26 2048 20 0 2048 19
+oracle_vec = 8 7 8 7 24 24 24 24 1 10 27 2048 21 1 4 21
+oracle_vec = 3 6 9 12 14 28 42 56 7 2 28 1536 22 2 4 31
+oracle_vec = 12 9 6 3 56 42 28 14 2 7 29 1536 23 3 4 32
+oracle_vec = 4 7 10 13 15 30 45 60 9 4 30 1536 28 4 4 33
+oracle_vec = 13 10 7 4 60 45 30 15 4 9 31 1536 29 7 4 99
+oracle_vec = 15 14 13 12 91 82 73 64 13 6 32 2048 31 2047 512 1024

@@ -1,0 +1,8 @@
+{
+  "name": "hole_012_tight_arith",
+  "mounts": {
+    "std": "../../../antt/lib",
+    "native": "../../../antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

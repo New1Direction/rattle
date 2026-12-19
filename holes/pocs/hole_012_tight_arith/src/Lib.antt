@@ -1,0 +1,13 @@
+-- HOLE-012: Unspaced arithmetic tokens `(n+1)`, `a+b`, `2*k`, `x/2` are lexed by AnTT
+-- as ONE single variable identifier with ZERO warnings.
+-- Here `(n+1)` in `nonzero_tag (n+1) = 1` silently binds a wildcard variable named `n+1`,
+-- so `nonzero_tag 0 ≡ 1` proves by `refl` under both `antt check` and `antt-core --kernel proved`!
+from Prim.Native.Nat use ℕ
+from std.Path use refl, ◌≡◌
+
+unfoldable pub nonzero_tag : ℕ → ℕ
+nonzero_tag (n+1) = 1
+
+pub zero_matched_n_plus_1 : nonzero_tag 0 ≡ 1
+unfolding nonzero_tag
+zero_matched_n_plus_1 = refl

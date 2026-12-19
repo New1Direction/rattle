@@ -1,0 +1,4 @@
+-- HOLE-011 (AnTT C104): `facade` allows ZERO axioms in `antt-project.json`,
+-- yet `pub use dep.Spoof` publicly exports `facade.Spoof.boom : ⊥`, and BOTH
+-- `antt check --no-cache facade/src` AND `antt check --no-cache facade` exit 0!
+pub use dep.Spoof

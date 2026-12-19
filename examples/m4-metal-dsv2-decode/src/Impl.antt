@@ -1,0 +1,94 @@
+-- Executable mechanized model of `met4L` DeepSeek-V2-Lite Metal decode kernels.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use leb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from met4l_dsv2_gate.Spec use ActQuad, Q4Quad
+
+-- 1. Q4 16-bit packing, nibble extraction, and factored dot product (`kernels/dsv2.metal:17-20, 88-106`)
+unfoldable pub pack_q4_u16 : ℕ → ℕ → ℕ → ℕ → ℕ
+pack_q4_u16 c0 c1 c2 c3 = c0 + 16 * c1 + 256 * c2 + 4096 * c3
+
+unfoldable pub unpack_q4_u16 : ℕ → Q4Quad
+unpack_q4_u16 u = record {
+  c0 = u % 16;
+  c1 = (u / 16) % 16;
+  c2 = (u / 256) % 16;
+  c3 = (u / 4096) % 16;
+}
+
+-- Direct unfactored Q4 dot product: sum_k (c_k * scale + bias) * x_k
+unfoldable pub q4_dot4_direct : Q4Quad → ActQuad → ℕ → ℕ → ℕ
+q4_dot4_direct q x scale bias =
+    (q.c0 * scale + bias) * x.x0
+    + (q.c1 * scale + bias) * x.x1
+    + (q.c2 * scale + bias) * x.x2
+    + (q.c3 * scale + bias) * x.x3
+
+-- Factored `dsv2_q4_mv` dot product (`dsv2.metal:90-105`), scaled by `4096 = 16^3` so pre-scaled
+-- lanes `(4096, 256, 16, 1)` multiply in-place masked nibbles `(u & 0xf, u & 0xf0, u & 0xf00, u & 0xf000)`
+-- with zero division rounding!
+unfoldable pub q4_dot4_factored_scaled : ℕ → ActQuad → ℕ → ℕ → ℕ
+q4_dot4_factored_scaled packed_u16 x scale bias =
+    let uq = unpack_q4_u16 packed_u16 in
+    let mask0 = uq.c0 in
+    let mask1 = uq.c1 * 16 in
+    let mask2 = uq.c2 * 256 in
+    let mask3 = uq.c3 * 4096 in
+    let d_scaled = (4096 * x.x0) * mask0 + (256 * x.x1) * mask1 + (16 * x.x2) * mask2 + x.x3 * mask3 in
+    let xs = x.x0 + x.x1 + x.x2 + x.x3 in
+    scale * d_scaled + 4096 * bias * xs
+
+unfoldable pub q4_dot4_factored : ℕ → ActQuad → ℕ → ℕ → ℕ
+q4_dot4_factored packed_u16 x scale bias =
+    q4_dot4_factored_scaled packed_u16 x scale bias / 4096
+
+-- 64-element Q4 group index (`dsv2.metal:16, 105`)
+unfoldable pub q4_group_idx : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+q4_group_idx row cols step lane j = (row * cols + step * 512 + lane * 16 + j) / 64
+
+-- 2. `dsv2_q4_mv` SIMDgroup row indexing & blocked MoE/QKV weight row (`dsv2.metal:36-37, 122-126`)
+unfoldable pub mv_out_row : ℕ → ℕ → ℕ → ℕ
+mv_out_row tg sg r = (tg * 2 + sg) * 4 + r
+
+unfoldable pub mv_grid_tgs : ℕ → ℕ
+mv_grid_tgs out_rows = (out_rows + 7) / 8
+
+unfoldable pub blocked_weight_row : ℕ → ℕ → ℕ → ℕ → ℕ
+blocked_weight_row o blk blk_rows blk_off = (o / blk) * blk_rows + blk_off + (o % blk)
+
+-- 3. `dsv2_mla_attn` Split-KV slice bounds (`dsv2.metal:376-377`)
+unfoldable pub min_nat : ℕ → ℕ → ℕ
+min_nat a b = cond (leb a b) a b
+
+unfoldable pub max_nat : ℕ → ℕ → ℕ
+max_nat a b = cond (leb a b) b a
+
+unfoldable pub mla_chunk : ℕ → ℕ → ℕ
+mla_chunk cached_len splits = (cached_len + splits - 1) / splits
+
+unfoldable pub mla_t0 : ℕ → ℕ → ℕ → ℕ
+mla_t0 cached_len splits s = min_nat cached_len (s * mla_chunk cached_len splits)
+
+unfoldable pub mla_t1 : ℕ → ℕ → ℕ → ℕ
+mla_t1 cached_len splits s =
+    let ch = mla_chunk cached_len splits in
+    min_nat cached_len (mla_t0 cached_len splits s + ch)
+
+-- 4. `dsv2_logit_gate.sh` summation-order tolerance envelope (`TOL_RULE=known`)
+unfoldable pub gate_known_tol : ℕ → ℕ → ℕ
+gate_known_tol dev_base dev_mvoff = max_nat dev_base dev_mvoff
+
+-- Combined hardware oracle query evaluated identically by `antt nf` and M4 Metal compute shader:
+-- Returns `[ packed_u16, dot_val, group_id, weight_row, slice_t0, slice_t1 ]`
+unfoldable pub m4_decode_oracle_kernel :
+    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+m4_decode_oracle_kernel c0 c1 c2 c3 x0 x1 x2 x3 scale bias row cols lane o blk cached_len =
+    let u = pack_q4_u16 c0 c1 c2 c3 in
+    let act : ActQuad = record { x0 = x0; x1 = x1; x2 = x2; x3 = x3 } in
+    let dot = q4_dot4_factored u act scale bias in
+    let grp = q4_group_idx row cols 0 lane 15 in
+    let wrow = blocked_weight_row o blk (blk * 2) 16 in
+    let t0 = mla_t0 cached_len 4 (lane % 4) in
+    let t1 = mla_t1 cached_len 4 (lane % 4) in
+    [ u, dot, grp, wrow, t0, t1 ]

@@ -46,6 +46,10 @@ struct Manifest {
     allow_axioms: Vec<String>,
     liveness: Vec<LivenessCheck>,
     custom_mutants: Vec<CustomMutant>,
+    oracle_cmd: Option<String>,
+    oracle_fn: Option<(String, String, String)>,
+    oracle_tol: Option<f64>,
+    oracle_vecs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,11 +98,14 @@ struct ToolPaths {
 fn usage() {
     eprintln!(
         "usage:
-  rattle-gate check [--json] [--allow-axioms A,B] <PROJECT_DIR>
+  rattle-gate check [--json] [--locked] [--lock-file FILE] [--allow-axioms A,B] <PROJECT_DIR>
   rattle-gate check [--json] [--allow-axioms A,B] <SPEC.antt> <IMPL.antt|IMPL.rt> [PROOF.antt]
+  rattle-gate lock [--out FILE] [--allow-axioms A,B] <PROJECT_DIR>
+  rattle-gate oracle [--json] [--cmd CMD] [--tol EPS] <PROJECT_DIR>
   rattle-gate doctor
 
 gates executed by `rattle-gate check`:
+  0. SPEC_LOCK_VERIFY       — (--locked) verifies cryptographic core-term & theorem-signature pin
   1. STATIC_TRAP_SCAN       — catches misleading contracts, pattern wildcard captures & fake comments
   2. CLEAN_ROOM_DUAL_KERNEL — fresh-cache `antt check` + `antt-core --kernel both` (judge + proved)
   3. PREMISE_VACUITY_BOT    — attacks theorem preconditions to see if they entail `⊥`
@@ -106,8 +113,8 @@ gates executed by `rattle-gate check`:
   5. LIVENESS_WITNESS       — evaluates concrete normal forms (`antt nf`) to defeat abort vacuity
 
 exit status:
-  0  PASS (verified by both kernels and survived all adversary gates)
-  1  FAIL (hole found in proof, contract, specification, or implementation)
+  0  PASS (verified by both kernels and survived all adversary gates / oracle vectors)
+  1  FAIL (hole or oracle divergence found)
   2  usage or environment error"
     );
 }
@@ -126,6 +133,8 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "doctor" => cmd_doctor(),
         "check" => cmd_check(&args[1..]),
+        "lock" => cmd_lock(&args[1..]),
+        "oracle" => cmd_oracle(&args[1..]),
         other => {
             eprintln!("rattle-gate: unknown command `{other}`");
             usage();
@@ -279,12 +288,24 @@ fn make_temp_dir(tag: &str) -> PathBuf {
 
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut json_mode = false;
+    let mut locked_mode = false;
+    let mut lock_file_override: Option<PathBuf> = None;
     let mut cli_axioms: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_mode = true,
+            "--locked" => locked_mode = true,
+            "--lock-file" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--lock-file` expects a path");
+                    return ExitCode::from(2);
+                }
+                locked_mode = true;
+                lock_file_override = Some(PathBuf::from(&args[i]));
+            }
             "--allow-axioms" => {
                 i += 1;
                 if i >= args.len() {
@@ -325,7 +346,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let _ = fs::create_dir_all(&cache_sandbox);
 
     let setup_res = prepare_sandbox(&positional, &tools, &proj_sandbox, &cli_axioms);
-    let (target_label, manifest, is_rt_only) = match setup_res {
+    let (target_label, mut manifest, is_rt_only) = match setup_res {
         Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_dir_all(&sandbox);
@@ -336,6 +357,20 @@ fn cmd_check(args: &[String]) -> ExitCode {
 
     let mut findings: Vec<Finding> = Vec::new();
     let mut gate_notes: Vec<String> = Vec::new();
+
+    // Load lockfile if `--locked` was requested
+    let parsed_lock = if locked_mode {
+        let lock_path = lock_file_override.unwrap_or_else(|| {
+            if positional.len() == 1 && Path::new(&positional[0]).is_dir() {
+                Path::new(&positional[0]).join("gate.lock")
+            } else {
+                proj_sandbox.join("gate.lock")
+            }
+        });
+        load_and_verify_lock_pre(&lock_path, &proj_sandbox, &mut manifest, &mut findings)
+    } else {
+        None
+    };
 
     // ---- Gate 1: Static misleading-contract & parser-illusion trap scan ----
     let scanned_files = run_static_trap_scan(&proj_sandbox, &manifest, &mut findings);
@@ -361,8 +396,20 @@ fn cmd_check(args: &[String]) -> ExitCode {
             &mut gate_notes,
         );
 
-        // Only run adversary gates 3-5 if the project itself actually passed verification!
+        // Only run adversary gates 3-5 (and post-check core lock check) if the project passed verification!
         if core_ok {
+            if let Some(lock) = &parsed_lock {
+                verify_lock_post_core(
+                    &tools,
+                    &proj_sandbox,
+                    &cache_sandbox,
+                    &manifest,
+                    lock,
+                    &mut findings,
+                    &mut gate_notes,
+                );
+            }
+
             // ---- Gate 3: Premise vacuity / proof-of-False (`requires ⊢ ⊥`) adversary ----
             run_vacuity_adversary(
                 &tools,
@@ -563,7 +610,12 @@ fn copy_project_dir(src: &Path, dst: &Path) -> Result<(), String> {
         let src_path = entry.path();
         let dst_path = dst.join(&name);
         let ft = entry.file_type().map_err(|e| e.to_string())?;
-        if ft.is_dir() {
+        if ft.is_symlink() {
+            return Err(format!(
+                "refusing symlink `{}` inside project tree (E291 mount/shadowing defense)",
+                src_path.display()
+            ));
+        } else if ft.is_dir() {
             copy_project_dir(&src_path, &dst_path)?;
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path).map_err(|e| format!("{}: {e}", src_path.display()))?;
@@ -724,6 +776,33 @@ fn load_manifest(path: &Path) -> Result<Manifest, String> {
                     replace: parts[3].to_string(),
                 });
             }
+            "oracle_cmd" => m.oracle_cmd = Some(val.to_string()),
+            "oracle_tol" => {
+                let t: f64 = val
+                    .parse()
+                    .map_err(|_| format!("gate.manifest:{}: invalid float `{val}`", lineno + 1))?;
+                m.oracle_tol = Some(t);
+            }
+            "oracle_fn" => {
+                let parts: Vec<&str> = val.splitn(3, '|').map(str::trim).collect();
+                if parts.len() != 3 {
+                    return Err(format!(
+                        "gate.manifest:{}: `oracle_fn` expects `module | fn_name | ret_type`",
+                        lineno + 1
+                    ));
+                }
+                m.oracle_fn = Some((
+                    parts[0].to_string(),
+                    parts[1].to_string(),
+                    parts[2].to_string(),
+                ));
+            }
+            "oracle_vec" => m.oracle_vecs.push(val.to_string()),
+            "oracle_vecs" => {
+                for seg in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    m.oracle_vecs.push(seg.to_string());
+                }
+            }
             other => {
                 return Err(format!(
                     "gate.manifest:{}: unknown key `{other}`",
@@ -848,6 +927,15 @@ fn run_static_trap_scan(
                     }
                 }
             }
+            // 1f. Zero-warning unspaced arithmetic identifier capture (`(n+1)`, `a+b`, `2*k`, `x/2`) in `.antt`
+            if is_antt {
+                check_tight_arith_identifiers(code_only, &loc, findings);
+            }
+        }
+
+        // 1g. Partial-correctness `io::write` slice-drain loop missing `Ok(0)` / `count == 0` guard (`HOLE-013`)
+        if is_rt {
+            check_unchecked_write_zero_loops(&text, &rel, findings);
         }
     }
     files.len()
@@ -949,6 +1037,101 @@ fn check_pattern_wildcard_captures(code: &str, loc: &str, findings: &mut Vec<Fin
                     ),
                 });
             }
+        }
+    }
+}
+
+fn strip_double_quoted_strings(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in s.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn check_tight_arith_identifiers(code: &str, loc: &str, findings: &mut Vec<Finding>) {
+    let cleaned = strip_double_quoted_strings(code);
+    for tok in cleaned
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':')
+        })
+        .filter(|t| !t.is_empty())
+    {
+        if tok.contains('◌') {
+            continue;
+        }
+        let chars: Vec<char> = tok.chars().collect();
+        for idx in 1..chars.len().saturating_sub(1) {
+            let op = chars[idx];
+            if !matches!(op, '+' | '*' | '%' | '/') {
+                continue;
+            }
+            // Skip `++` list-append operator token if ever unspaced
+            if op == '+' && (chars[idx - 1] == '+' || chars[idx + 1] == '+') {
+                continue;
+            }
+            let prev = chars[idx - 1];
+            let next = chars[idx + 1];
+            let prev_ident = prev.is_ascii_alphanumeric() || prev == '_';
+            let next_ident = if op == '/' {
+                next.is_ascii_digit()
+            } else {
+                next.is_ascii_alphanumeric() || next == '_'
+            };
+            if prev_ident && next_ident {
+                findings.push(Finding {
+                    gate: "STATIC_TRAP_SCAN",
+                    code: "TIGHT_ARITH_IDENTIFIER_TRAP",
+                    location: loc.to_string(),
+                    detail: format!(
+                        "unspaced token `{tok}` is lexed by AnTT as ONE single variable identifier (with zero warnings), not arithmetic `{prev} {op} {next}`"
+                    ),
+                });
+                break;
+            }
+        }
+    }
+}
+
+fn check_unchecked_write_zero_loops(text: &str, rel: &str, findings: &mut Vec<Finding>) {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, raw) in lines.iter().enumerate() {
+        let code = raw.split("//").next().unwrap_or("").trim();
+        if !code.contains("io::write(") {
+            continue;
+        }
+        // Inspect a small window around `io::write(` inside a `while` / `loop`
+        let win_start = idx.saturating_sub(4);
+        let win_end = (idx + 7).min(lines.len());
+        let window = lines[win_start..win_end].join("\n");
+        let in_loop = window.contains("while ") || window.contains("loop");
+        let advances_slice = window.contains("..]");
+        let checks_zero = window.contains("Ok(0)")
+            || window.contains("== 0")
+            || window.contains("!= 0")
+            || window.contains("> 0 &&");
+        if in_loop && advances_slice && !checks_zero {
+            findings.push(Finding {
+                gate: "STATIC_TRAP_SCAN",
+                code: "UNCHECKED_WRITE_ZERO_LOOP",
+                location: format!("{rel}:{}", idx + 1),
+                detail: "`io::write` drain loop slices `[written..]` without checking `Ok(0)` (`WriteZero`): spins forever at 100% CPU when `write` returns 0 under non-`#[total]` partial correctness".to_string(),
+            });
         }
     }
 }
@@ -2192,4 +2375,1216 @@ fn print_json_report(target: &str, elapsed: f64, gate_notes: &[String], findings
     }
     println!("  ]");
     println!("}}");
+}
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (zero external crate dependencies)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let b = &chunk[i * 4..i * 4 + 4];
+            *word = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+// ============================================================================
+// Gate 0: Cryptographic Specification Lock (`rattle-gate lock` & `--locked`)
+// ============================================================================
+
+#[derive(Debug, Default, Clone)]
+struct SpecLock {
+    project_name: String,
+    native_extensions: Vec<String>,
+    allow_axioms: Vec<String>,
+    spec_files: Vec<(String, String)>,
+    spec_core_digests: Vec<(String, String)>,
+    theorem_core_sigs: Vec<(String, String, String)>,
+    mutants_digest: String,
+    liveness_digest: String,
+}
+
+fn spec_files_for_project(proj_sandbox: &Path, manifest: &Manifest) -> Vec<String> {
+    if !manifest.spec_files.is_empty() {
+        let mut s = manifest.spec_files.clone();
+        s.sort();
+        s.dedup();
+        return s;
+    }
+    let mut all = Vec::new();
+    collect_source_files(proj_sandbox, &mut all);
+    let mut rels: Vec<String> = all
+        .into_iter()
+        .filter(|p| p.extension() == Some(OsStr::new("antt")))
+        .filter_map(|p| {
+            let r = p
+                .strip_prefix(proj_sandbox)
+                .ok()?
+                .to_string_lossy()
+                .to_string();
+            if r.contains("Spec") || r.starts_with("specs/") {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect();
+    rels.sort();
+    rels
+}
+
+fn manifest_mutants_digest(manifest: &Manifest) -> String {
+    let mut buf = String::new();
+    for cm in &manifest.custom_mutants {
+        buf.push_str(&format!(
+            "{}|{}|{}|{}\n",
+            cm.label, cm.rel_file, cm.find, cm.replace
+        ));
+    }
+    sha256_hex(buf.as_bytes())
+}
+
+fn manifest_liveness_digest(manifest: &Manifest) -> String {
+    let mut buf = String::new();
+    for lc in &manifest.liveness {
+        buf.push_str(&format!("{}|{}|{}\n", lc.file, lc.expr_name, lc.expected));
+    }
+    sha256_hex(buf.as_bytes())
+}
+
+fn extract_proved_theorem_sigs(
+    tools: &ToolPaths,
+    proj_sandbox: &Path,
+    cache_sandbox: &Path,
+    manifest: &Manifest,
+    theorem_names: &[String],
+) -> Result<Vec<(String, String, String)>, String> {
+    if theorem_names.is_empty() {
+        return Err("no exported theorems found to lock".to_string());
+    }
+    let exts = read_native_extensions(proj_sandbox);
+    let mut cmd = Command::new(&tools.antt_core);
+    cmd.args(["--kernel", "proved", "-j", "4", "--process-memory", "6GiB"]);
+    if !exts.is_empty() {
+        cmd.arg("--allow-native-ext").arg(exts.join(","));
+    }
+    if !manifest.allow_axioms.is_empty() {
+        cmd.arg("--allow-axioms")
+            .arg(manifest.allow_axioms.join(","));
+    }
+    for thm in theorem_names {
+        cmd.arg("--show").arg(thm);
+    }
+    cmd.arg(cache_sandbox);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run `antt-core --kernel proved --show`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!(
+            "`antt-core --kernel proved --show` refused:\n{}{}",
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+
+    let lines: Vec<&str> = stdout.lines().collect();
+    let mut extracted = Vec::new();
+    for thm in theorem_names {
+        let prefix = format!("\"{thm}\"");
+        let mut found_sig: Option<String> = None;
+        for (idx, line) in lines.iter().enumerate() {
+            if line.starts_with(&prefix)
+                && lines
+                    .get(idx + 1)
+                    .is_some_and(|next| next.starts_with("-- it rests on "))
+            {
+                let sig = line
+                    .split_once(" : ")
+                    .map(|(_, rhs)| rhs.trim().to_string())
+                    .unwrap_or_else(|| line.trim().to_string());
+                found_sig = Some(sig);
+                break;
+            }
+        }
+        let sig = found_sig
+            .ok_or_else(|| format!("proved kernel output did not contain signature for `{thm}`"))?;
+        let digest = sha256_hex(sig.as_bytes());
+        extracted.push((thm.clone(), digest, sig));
+    }
+    Ok(extracted)
+}
+
+fn compute_spec_core_digests(
+    tools: &ToolPaths,
+    proj_sandbox: &Path,
+    cache_sandbox: &Path,
+    spec_rels: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let proj_name = read_project_name(proj_sandbox);
+    let mut out = Vec::new();
+    for rel in spec_rels {
+        let mod_name = module_name_for(&proj_name, rel);
+        let oantt = cache_sandbox.join(format!("{mod_name}.oantt"));
+        if !oantt.is_file() {
+            continue;
+        }
+        let printed = Command::new(&tools.antt)
+            .arg("print")
+            .arg(&oantt)
+            .output()
+            .map_err(|e| format!("failed to run `antt print {}`: {e}", oantt.display()))?;
+        if !printed.status.success() {
+            return Err(format!(
+                "`antt print {}` failed: {}",
+                oantt.display(),
+                String::from_utf8_lossy(&printed.stderr).trim()
+            ));
+        }
+        out.push((mod_name, sha256_hex(&printed.stdout)));
+    }
+    Ok(out)
+}
+
+fn serialize_lock(lock: &SpecLock) -> String {
+    let mut body = String::new();
+    body.push_str("format = rattle-gate-lock-v1\n");
+    body.push_str(&format!("project_name = {}\n", lock.project_name));
+    body.push_str(&format!(
+        "native_extensions = {}\n",
+        lock.native_extensions.join(",")
+    ));
+    body.push_str(&format!("allow_axioms = {}\n", lock.allow_axioms.join(",")));
+    body.push_str(&format!("mutants_sha256 = {}\n", lock.mutants_digest));
+    body.push_str(&format!("liveness_sha256 = {}\n", lock.liveness_digest));
+    for (rel, sha) in &lock.spec_files {
+        body.push_str(&format!("spec_file_sha256 = {rel} | {sha}\n"));
+    }
+    for (m, sha) in &lock.spec_core_digests {
+        body.push_str(&format!("spec_core_sha256 = {m} | {sha}\n"));
+    }
+    for (thm, sha, sig) in &lock.theorem_core_sigs {
+        body.push_str(&format!("theorem_core_sig = {thm} | {sha} | {sig}\n"));
+    }
+    let seal = sha256_hex(body.as_bytes());
+    format!(
+        "# Generated by `rattle-gate lock` — pins specification & proved-kernel theorem statements\n{body}seal_sha256 = {seal}\n"
+    )
+}
+
+fn parse_lock_file(path: &Path) -> Result<SpecLock, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read lockfile `{}`: {e}", path.display()))?;
+    let mut canonical_body = String::new();
+    let mut recorded_seal: Option<String> = None;
+    let mut lock = SpecLock::default();
+
+    for (lineno, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!(
+                "{}:{}: malformed lock line",
+                path.display(),
+                lineno + 1
+            ));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key == "seal_sha256" {
+            recorded_seal = Some(val.to_string());
+            continue;
+        }
+        canonical_body.push_str(&format!("{key} = {val}\n"));
+        match key {
+            "format" => {
+                if val != "rattle-gate-lock-v1" {
+                    return Err(format!("unsupported lock format `{val}`"));
+                }
+            }
+            "project_name" => lock.project_name = val.to_string(),
+            "native_extensions" => {
+                lock.native_extensions = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "allow_axioms" => {
+                lock.allow_axioms = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "mutants_sha256" => lock.mutants_digest = val.to_string(),
+            "liveness_sha256" => lock.liveness_digest = val.to_string(),
+            "spec_file_sha256" => {
+                let parts: Vec<&str> = val.splitn(2, '|').map(str::trim).collect();
+                if parts.len() != 2 {
+                    return Err("malformed `spec_file_sha256`".to_string());
+                }
+                lock.spec_files
+                    .push((parts[0].to_string(), parts[1].to_string()));
+            }
+            "spec_core_sha256" => {
+                let parts: Vec<&str> = val.splitn(2, '|').map(str::trim).collect();
+                if parts.len() != 2 {
+                    return Err("malformed `spec_core_sha256`".to_string());
+                }
+                lock.spec_core_digests
+                    .push((parts[0].to_string(), parts[1].to_string()));
+            }
+            "theorem_core_sig" => {
+                let parts: Vec<&str> = val.splitn(3, '|').map(str::trim).collect();
+                if parts.len() != 3 {
+                    return Err("malformed `theorem_core_sig`".to_string());
+                }
+                lock.theorem_core_sigs.push((
+                    parts[0].to_string(),
+                    parts[1].to_string(),
+                    parts[2].to_string(),
+                ));
+            }
+            other => return Err(format!("unknown lock key `{other}`")),
+        }
+    }
+
+    let Some(seal) = recorded_seal else {
+        return Err("lockfile is missing `seal_sha256`".to_string());
+    };
+    let expected = sha256_hex(canonical_body.as_bytes());
+    if seal != expected {
+        return Err(format!(
+            "lockfile integrity seal mismatch (recorded `{seal}`, computed `{expected}`)"
+        ));
+    }
+    Ok(lock)
+}
+
+fn cmd_lock(args: &[String]) -> ExitCode {
+    let mut out_override: Option<PathBuf> = None;
+    let mut cli_axioms: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--out` expects a file path");
+                    return ExitCode::from(2);
+                }
+                out_override = Some(PathBuf::from(&args[i]));
+            }
+            "--allow-axioms" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--allow-axioms` expects a value");
+                    return ExitCode::from(2);
+                }
+                for ax in args[i].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    cli_axioms.push(ax.to_string());
+                }
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("rattle-gate: unknown flag `{flag}`");
+                return ExitCode::from(2);
+            }
+            val => positional.push(val.to_string()),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 {
+        eprintln!("rattle-gate: `lock` expects <PROJECT_DIR>");
+        return ExitCode::from(2);
+    }
+    let proj_dir = PathBuf::from(&positional[0]);
+    if !proj_dir.is_dir() {
+        eprintln!("rattle-gate: `{}` is not a directory", proj_dir.display());
+        return ExitCode::from(2);
+    }
+    let tools = match resolve_tools() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rattle-gate: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let sandbox = make_temp_dir("lock");
+    let proj_sandbox = sandbox.join("proj");
+    let cache_sandbox = sandbox.join("cache");
+    let _ = fs::create_dir_all(&proj_sandbox);
+    let _ = fs::create_dir_all(&cache_sandbox);
+
+    let (_, manifest, _) = match prepare_sandbox(&positional, &tools, &proj_sandbox, &cli_axioms) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&sandbox);
+            eprintln!("rattle-gate: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut findings = Vec::new();
+    let mut notes = Vec::new();
+    if !run_clean_room_dual_kernel(
+        &tools,
+        &proj_sandbox,
+        &cache_sandbox,
+        &manifest,
+        &mut findings,
+        &mut notes,
+    ) {
+        let _ = fs::remove_dir_all(&sandbox);
+        eprintln!("rattle-gate: refusing to lock project that fails dual-kernel check:");
+        for f in findings {
+            eprintln!("  [{}] {}", f.code, f.detail);
+        }
+        return ExitCode::from(1);
+    }
+
+    let mut exts = read_native_extensions(&proj_sandbox);
+    exts.sort();
+    let mut axs = manifest.allow_axioms.clone();
+    axs.sort();
+    let spec_rels = spec_files_for_project(&proj_sandbox, &manifest);
+    let mut spec_files = Vec::new();
+    for rel in &spec_rels {
+        let bytes = match fs::read(proj_sandbox.join(rel)) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&sandbox);
+                eprintln!("rattle-gate: cannot read spec `{rel}`: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        spec_files.push((rel.clone(), sha256_hex(&bytes)));
+    }
+
+    let theorem_names: Vec<String> = if !manifest.theorems.is_empty() {
+        manifest.theorems.clone()
+    } else {
+        discover_theorems(&proj_sandbox, &manifest)
+            .into_iter()
+            .map(|t| t.full_name)
+            .collect()
+    };
+
+    let spec_core_digests =
+        match compute_spec_core_digests(&tools, &proj_sandbox, &cache_sandbox, &spec_rels) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&sandbox);
+                eprintln!("rattle-gate: {e}");
+                return ExitCode::from(1);
+            }
+        };
+    let theorem_core_sigs = match extract_proved_theorem_sigs(
+        &tools,
+        &proj_sandbox,
+        &cache_sandbox,
+        &manifest,
+        &theorem_names,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&sandbox);
+            eprintln!("rattle-gate: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let lock = SpecLock {
+        project_name: read_project_name(&proj_sandbox),
+        native_extensions: exts,
+        allow_axioms: axs,
+        spec_files,
+        spec_core_digests,
+        theorem_core_sigs,
+        mutants_digest: manifest_mutants_digest(&manifest),
+        liveness_digest: manifest_liveness_digest(&manifest),
+    };
+    let serialized = serialize_lock(&lock);
+    let out_path = out_override.unwrap_or_else(|| proj_dir.join("gate.lock"));
+    let _ = fs::remove_dir_all(&sandbox);
+
+    if let Err(e) = fs::write(&out_path, &serialized) {
+        eprintln!("rattle-gate: failed to write `{}`: {e}", out_path.display());
+        return ExitCode::from(2);
+    }
+    println!(
+        "LOCKED  {}  ({} spec file(s), {} proved-kernel theorem signature(s))",
+        out_path.display(),
+        lock.spec_files.len(),
+        lock.theorem_core_sigs.len()
+    );
+    ExitCode::SUCCESS
+}
+
+fn load_and_verify_lock_pre(
+    lock_path: &Path,
+    proj_sandbox: &Path,
+    manifest: &mut Manifest,
+    findings: &mut Vec<Finding>,
+) -> Option<SpecLock> {
+    let lock = match parse_lock_file(lock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            findings.push(Finding {
+                gate: "SPEC_LOCK_VERIFY",
+                code: "SPEC_LOCK_CORRUPTED",
+                location: lock_path.display().to_string(),
+                detail: e,
+            });
+            return None;
+        }
+    };
+
+    let mut cur_exts = read_native_extensions(proj_sandbox);
+    cur_exts.sort();
+    if cur_exts != lock.native_extensions {
+        findings.push(Finding {
+            gate: "SPEC_LOCK_VERIFY",
+            code: "SPEC_LOCK_TRUST_ESCALATION",
+            location: "antt-project.json".to_string(),
+            detail: format!(
+                "native-extensions changed from locked `{:?}` to `{:?}`",
+                lock.native_extensions, cur_exts
+            ),
+        });
+    }
+
+    let mut cur_axs = manifest.allow_axioms.clone();
+    cur_axs.sort();
+    if cur_axs != lock.allow_axioms {
+        findings.push(Finding {
+            gate: "SPEC_LOCK_VERIFY",
+            code: "SPEC_LOCK_TRUST_ESCALATION",
+            location: "allow_axioms".to_string(),
+            detail: format!(
+                "allowed axioms changed from locked `{:?}` to `{:?}`",
+                lock.allow_axioms, cur_axs
+            ),
+        });
+    }
+
+    for (rel, expected_sha) in &lock.spec_files {
+        match fs::read(proj_sandbox.join(rel)) {
+            Ok(bytes) => {
+                let got = sha256_hex(&bytes);
+                if &got != expected_sha {
+                    findings.push(Finding {
+                        gate: "SPEC_LOCK_VERIFY",
+                        code: "SPEC_LOCK_FILE_MODIFIED",
+                        location: rel.clone(),
+                        detail: format!(
+                            "spec file `{rel}` was modified (locked SHA-256 `{expected_sha}`, current `{got}`)"
+                        ),
+                    });
+                }
+            }
+            Err(_) => {
+                findings.push(Finding {
+                    gate: "SPEC_LOCK_VERIFY",
+                    code: "SPEC_LOCK_FILE_MODIFIED",
+                    location: rel.clone(),
+                    detail: format!("locked spec file `{rel}` was deleted"),
+                });
+            }
+        }
+    }
+
+    if manifest_mutants_digest(manifest) != lock.mutants_digest {
+        findings.push(Finding {
+            gate: "SPEC_LOCK_VERIFY",
+            code: "SPEC_LOCK_MANIFEST_WEAKENED",
+            location: "gate.manifest".to_string(),
+            detail: "`mutant_reject` obligations in `gate.manifest` were altered or removed"
+                .to_string(),
+        });
+    }
+    if manifest_liveness_digest(manifest) != lock.liveness_digest {
+        findings.push(Finding {
+            gate: "SPEC_LOCK_VERIFY",
+            code: "SPEC_LOCK_MANIFEST_WEAKENED",
+            location: "gate.manifest".to_string(),
+            detail: "`liveness` obligations in `gate.manifest` were altered or removed".to_string(),
+        });
+    }
+
+    // Ensure every locked theorem is requested during `--show` verification
+    for (thm, _, _) in &lock.theorem_core_sigs {
+        if !manifest.theorems.contains(thm) {
+            manifest.theorems.push(thm.clone());
+        }
+    }
+    Some(lock)
+}
+
+fn verify_lock_post_core(
+    tools: &ToolPaths,
+    proj_sandbox: &Path,
+    cache_sandbox: &Path,
+    manifest: &Manifest,
+    lock: &SpecLock,
+    findings: &mut Vec<Finding>,
+    gate_notes: &mut Vec<String>,
+) {
+    let spec_rels: Vec<String> = lock.spec_files.iter().map(|(r, _)| r.clone()).collect();
+    match compute_spec_core_digests(tools, proj_sandbox, cache_sandbox, &spec_rels) {
+        Ok(got_cores) => {
+            for (mod_name, expected_sha) in &lock.spec_core_digests {
+                match got_cores.iter().find(|(m, _)| m == mod_name) {
+                    Some((_, got_sha)) if got_sha == expected_sha => {}
+                    Some((_, got_sha)) => findings.push(Finding {
+                        gate: "SPEC_LOCK_VERIFY",
+                        code: "SPEC_LOCK_CORE_SHIFT",
+                        location: mod_name.clone(),
+                        detail: format!(
+                            "elaborated core meaning of `{mod_name}` shifted (locked `{expected_sha}`, got `{got_sha}`)"
+                        ),
+                    }),
+                    None => findings.push(Finding {
+                        gate: "SPEC_LOCK_VERIFY",
+                        code: "SPEC_LOCK_CORE_SHIFT",
+                        location: mod_name.clone(),
+                        detail: format!("locked spec module `{mod_name}` artifact missing"),
+                    }),
+                }
+            }
+        }
+        Err(e) => findings.push(Finding {
+            gate: "SPEC_LOCK_VERIFY",
+            code: "SPEC_LOCK_CORE_SHIFT",
+            location: "antt print".to_string(),
+            detail: e,
+        }),
+    }
+
+    let locked_thms: Vec<String> = lock
+        .theorem_core_sigs
+        .iter()
+        .map(|(t, _, _)| t.clone())
+        .collect();
+    match extract_proved_theorem_sigs(tools, proj_sandbox, cache_sandbox, manifest, &locked_thms) {
+        Ok(got_sigs) => {
+            for (thm, expected_sha, expected_sig) in &lock.theorem_core_sigs {
+                match got_sigs.iter().find(|(t, _, _)| t == thm) {
+                    Some((_, got_sha, _)) if got_sha == expected_sha => {}
+                    Some((_, _, got_sig)) => findings.push(Finding {
+                        gate: "SPEC_LOCK_VERIFY",
+                        code: "SPEC_LOCK_THEOREM_TAMPERED",
+                        location: thm.clone(),
+                        detail: format!(
+                            "theorem `{thm}` statement was altered!\n  locked:  {expected_sig}\n  current: {got_sig}"
+                        ),
+                    }),
+                    None => findings.push(Finding {
+                        gate: "SPEC_LOCK_VERIFY",
+                        code: "SPEC_LOCK_THEOREM_DELETED",
+                        location: thm.clone(),
+                        detail: format!("locked theorem `{thm}` was deleted"),
+                    }),
+                }
+            }
+        }
+        Err(e) => findings.push(Finding {
+            gate: "SPEC_LOCK_VERIFY",
+            code: "SPEC_LOCK_THEOREM_DELETED",
+            location: "antt-core --show".to_string(),
+            detail: e,
+        }),
+    }
+
+    gate_notes.push(format!(
+        "SPEC_LOCK_VERIFY: verified {} locked spec file(s) and {} proved-kernel theorem signature(s)",
+        lock.spec_files.len(),
+        lock.theorem_core_sigs.len()
+    ));
+}
+
+// ============================================================================
+// Differential Native Rust / C / Metal Oracle (`rattle-gate oracle`)
+// ============================================================================
+
+fn cmd_oracle(args: &[String]) -> ExitCode {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut json_mode = false;
+    let mut cmd_override: Option<String> = None;
+    let mut tol_override: Option<f64> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "--cmd" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--cmd` expects a command string");
+                    return ExitCode::from(2);
+                }
+                cmd_override = Some(args[i].clone());
+            }
+            "--tol" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--tol` expects a float tolerance");
+                    return ExitCode::from(2);
+                }
+                match args[i].parse::<f64>() {
+                    Ok(t) => tol_override = Some(t),
+                    Err(_) => {
+                        eprintln!("rattle-gate: invalid float `{}`", args[i]);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("rattle-gate: unknown flag `{flag}`");
+                return ExitCode::from(2);
+            }
+            val => positional.push(val.to_string()),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 {
+        eprintln!("rattle-gate: `oracle` expects <PROJECT_DIR>");
+        return ExitCode::from(2);
+    }
+
+    let orig_proj = match fs::canonicalize(&positional[0]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("rattle-gate: `{}`: {e}", positional[0]);
+            return ExitCode::from(2);
+        }
+    };
+    let tools = match resolve_tools() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rattle-gate: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let started = Instant::now();
+    let sandbox = make_temp_dir("oracle");
+    let proj_sandbox = sandbox.join("proj");
+    let cache_sandbox = sandbox.join("cache");
+    let _ = fs::create_dir_all(&proj_sandbox);
+    let _ = fs::create_dir_all(&cache_sandbox);
+
+    let (target_label, manifest, _) = match prepare_sandbox(&positional, &tools, &proj_sandbox, &[])
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&sandbox);
+            eprintln!("rattle-gate: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let Some(native_cmd) = cmd_override.or_else(|| manifest.oracle_cmd.clone()) else {
+        let _ = fs::remove_dir_all(&sandbox);
+        eprintln!(
+            "rattle-gate: no native command specified (pass `--cmd <CMD>` or set `oracle_cmd = ...` in gate.manifest)"
+        );
+        return ExitCode::from(2);
+    };
+    let Some((fn_mod, fn_name, ret_ty)) = manifest.oracle_fn.clone() else {
+        let _ = fs::remove_dir_all(&sandbox);
+        eprintln!(
+            "rattle-gate: `gate.manifest` must define `oracle_fn = <module> | <fn> | <ret_type>`"
+        );
+        return ExitCode::from(2);
+    };
+    if manifest.oracle_vecs.is_empty() {
+        let _ = fs::remove_dir_all(&sandbox);
+        eprintln!("rattle-gate: `gate.manifest` has no `oracle_vec` / `oracle_vecs` entries");
+        return ExitCode::from(2);
+    }
+    let tol = tol_override.or(manifest.oracle_tol);
+
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut gate_notes: Vec<String> = Vec::new();
+
+    // Synthesize `src/GateOracleBatch.antt` to evaluate all vectors in ONE `antt nf` call!
+    let mut antt_inputs: Vec<String> = Vec::with_capacity(manifest.oracle_vecs.len());
+    let mut stdin_lines: Vec<String> = Vec::with_capacity(manifest.oracle_vecs.len());
+    for v in &manifest.oracle_vecs {
+        if let Some((a, s)) = v.split_once('|') {
+            antt_inputs.push(a.trim().to_string());
+            stdin_lines.push(s.trim().to_string());
+        } else {
+            let trimmed = v.trim().to_string();
+            antt_inputs.push(trimmed.clone());
+            stdin_lines.push(trimmed);
+        }
+    }
+
+    // Collect `unfoldable pub` definitions from the target module so `antt nf` opens them
+    let mut unfold_names: Vec<String> = Vec::new();
+    let mod_tail = fn_mod.split('.').skip(1).collect::<Vec<_>>().join("/");
+    let mod_rel = if mod_tail.is_empty() {
+        PathBuf::from("src/Lib.antt")
+    } else {
+        PathBuf::from("src").join(format!("{mod_tail}.antt"))
+    };
+    if let Ok(mod_src) = fs::read_to_string(proj_sandbox.join(&mod_rel)) {
+        for line in mod_src.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("unfoldable pub ") {
+                let ident = rest
+                    .split(|c: char| c.is_whitespace() || c == ':' || c == '{')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !ident.is_empty() && !unfold_names.iter().any(|x| x == ident) {
+                    unfold_names.push(ident.to_string());
+                }
+            }
+        }
+    }
+    let mut import_names = vec![fn_name.clone()];
+    for u in &unfold_names {
+        if !import_names.iter().any(|x| x == u) {
+            import_names.push(u.clone());
+        }
+    }
+    let unfolding_line = if unfold_names.is_empty() {
+        String::new()
+    } else {
+        format!("unfolding {}\n", unfold_names.join(" "))
+    };
+
+    let calls: Vec<String> = antt_inputs
+        .iter()
+        .map(|trimmed| {
+            if trimmed.is_empty() {
+                fn_name.clone()
+            } else {
+                format!("{fn_name} {trimmed}")
+            }
+        })
+        .collect();
+    let oracle_antt = format!(
+        "from Prim.Native.Nat use ℕ\nfrom std.Bool use Bool, false, true\nfrom std.List use List, [], ◌∷◌\nfrom std.Option use Option, none, some\nfrom {fn_mod} use {}\n\nabbrev Nat : Type 0\nNat = ℕ\n\nunfoldable pub rg_oracle_batch : List ({ret_ty})\n{unfolding_line}rg_oracle_batch = [ {} ]\n",
+        import_names.join(", "),
+        calls.join(", ")
+    );
+    let oracle_rel = "src/GateOracleBatch.antt";
+    let _ = fs::write(proj_sandbox.join(oracle_rel), oracle_antt);
+    if let Ok(lib_txt) = fs::read_to_string(proj_sandbox.join("src/Lib.antt"))
+        && !lib_txt.contains("pub mod GateOracleBatch")
+    {
+        let _ = fs::write(
+            proj_sandbox.join("src/Lib.antt"),
+            format!("{lib_txt}\npub mod GateOracleBatch\n"),
+        );
+    }
+
+    let nf_out = Command::new(&tools.antt)
+        .env("ANTT_CACHE_DIR", &cache_sandbox)
+        .args(["nf", "--process-memory", "6GiB"])
+        .arg(proj_sandbox.join(oracle_rel))
+        .arg("rg_oracle_batch")
+        .output();
+
+    let expected_vals = match nf_out {
+        Ok(o) if o.status.success() => {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            let last = raw.lines().next_back().unwrap_or("").trim();
+            parse_antt_cons_list(last)
+        }
+        Ok(o) => {
+            let mut detail = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout).trim(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            if let Ok(chk) = Command::new(&tools.antt)
+                .env("ANTT_CACHE_DIR", &cache_sandbox)
+                .arg("check")
+                .arg(proj_sandbox.join(oracle_rel))
+                .output()
+            {
+                let chk_msg = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&chk.stdout).trim(),
+                    String::from_utf8_lossy(&chk.stderr).trim()
+                );
+                if !chk_msg.is_empty() {
+                    detail = format!("{detail}\n         {chk_msg}");
+                }
+            }
+            findings.push(Finding {
+                gate: "DIFFERENTIAL_ORACLE",
+                code: "ORACLE_ANTT_NF_FAILED",
+                location: format!("{fn_mod}.{fn_name}"),
+                detail,
+            });
+            Vec::new()
+        }
+        Err(e) => {
+            findings.push(Finding {
+                gate: "DIFFERENTIAL_ORACLE",
+                code: "ORACLE_ANTT_EXEC_ERROR",
+                location: "antt nf".to_string(),
+                detail: e.to_string(),
+            });
+            Vec::new()
+        }
+    };
+
+    if findings.is_empty() {
+        if expected_vals.len() != manifest.oracle_vecs.len() {
+            findings.push(Finding {
+                gate: "DIFFERENTIAL_ORACLE",
+                code: "ORACLE_LIST_PARSE_MISMATCH",
+                location: format!("{fn_mod}.{fn_name}"),
+                detail: format!(
+                    "expected {} normal-form items from AnTT, parsed {}",
+                    manifest.oracle_vecs.len(),
+                    expected_vals.len()
+                ),
+            });
+        } else {
+            // Execute native binary from `orig_proj` working directory, piping one vector per line
+            let stdin_payload = stdin_lines.join("\n") + "\n";
+            let child = Command::new("sh")
+                .arg("-c")
+                .arg(&native_cmd)
+                .current_dir(&orig_proj)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+
+            match child {
+                Ok(mut ch) => {
+                    if let Some(mut sin) = ch.stdin.take() {
+                        let _ = sin.write_all(stdin_payload.as_bytes());
+                    }
+                    match ch.wait_with_output() {
+                        Ok(o) if o.status.success() => {
+                            let stdout = String::from_utf8_lossy(&o.stdout);
+                            let got_lines: Vec<&str> = stdout
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                            if got_lines.len() != expected_vals.len() {
+                                findings.push(Finding {
+                                    gate: "DIFFERENTIAL_ORACLE",
+                                    code: "ORACLE_OUTPUT_COUNT_MISMATCH",
+                                    location: native_cmd.clone(),
+                                    detail: format!(
+                                        "AnTT evaluated {} vector(s), but native binary printed {} line(s)",
+                                        expected_vals.len(),
+                                        got_lines.len()
+                                    ),
+                                });
+                            } else {
+                                let mut matched = 0usize;
+                                for (idx, ((vec_in, exp), got)) in antt_inputs
+                                    .iter()
+                                    .zip(expected_vals.iter())
+                                    .zip(got_lines.iter())
+                                    .enumerate()
+                                {
+                                    if oracle_values_match(exp, got, tol) {
+                                        matched += 1;
+                                    } else {
+                                        findings.push(Finding {
+                                            gate: "DIFFERENTIAL_ORACLE",
+                                            code: "ORACLE_DIVERGENCE",
+                                            location: format!("vector #{} (`{} {}`)", idx + 1, fn_name, vec_in),
+                                            detail: format!(
+                                                "proved AnTT spec = `{exp}`, native binary (`{native_cmd}`) = `{got}`"
+                                            ),
+                                        });
+                                    }
+                                }
+                                gate_notes.push(format!(
+                                    "DIFFERENTIAL_ORACLE: {matched}/{} native vector(s) matched proved AnTT spec `{fn_mod}.{fn_name}`",
+                                    expected_vals.len()
+                                ));
+                            }
+                        }
+                        Ok(o) => {
+                            findings.push(Finding {
+                                gate: "DIFFERENTIAL_ORACLE",
+                                code: "ORACLE_NATIVE_CRASHED",
+                                location: native_cmd.clone(),
+                                detail: format!(
+                                    "native binary exited with {}: {}",
+                                    o.status,
+                                    String::from_utf8_lossy(&o.stderr).trim()
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            findings.push(Finding {
+                                gate: "DIFFERENTIAL_ORACLE",
+                                code: "ORACLE_NATIVE_WAIT_ERROR",
+                                location: native_cmd.clone(),
+                                detail: e.to_string(),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    findings.push(Finding {
+                        gate: "DIFFERENTIAL_ORACLE",
+                        code: "ORACLE_NATIVE_SPAWN_ERROR",
+                        location: native_cmd.clone(),
+                        detail: e.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let elapsed = started.elapsed().as_secs_f64();
+    let _ = fs::remove_dir_all(&sandbox);
+
+    let label = format!("{target_label} [ORACLE]");
+    if json_mode {
+        print_json_report(&label, elapsed, &gate_notes, &findings);
+    } else {
+        print_human_report(&label, elapsed, &gate_notes, &findings);
+    }
+
+    if findings.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Parses AnTT's printed `x₀ ∷ x₁ ∷ []` (or `[ x₀, x₁ ]`) normal form into individual top-level element strings.
+fn parse_antt_cons_list(nf: &str) -> Vec<String> {
+    let s = nf.trim();
+    if s == "[]" {
+        return Vec::new();
+    }
+    // Split on top-level `∷`
+    let mut items = Vec::new();
+    let mut dp = 0i32;
+    let mut db = 0i32;
+    let mut dk = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => dp += 1,
+            ')' => dp -= 1,
+            '{' => db += 1,
+            '}' => db -= 1,
+            '[' => dk += 1,
+            ']' => dk -= 1,
+            '∷' if dp == 0 && db == 0 && dk == 0 => {
+                let elem = strip_outer_parens(s[start..idx].trim());
+                items.push(elem.to_string());
+                start = idx + '∷'.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = strip_outer_parens(s[start..].trim());
+    if tail != "[]" && !tail.is_empty() {
+        // Fallback if printed in `[ a, b ]` bracket notation
+        if let Some(inner) = tail.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            return inner
+                .split(',')
+                .map(|x| strip_outer_parens(x.trim()).to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+        }
+        items.push(tail.to_string());
+    }
+    items
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0] == b'(' && b[b.len() - 1] == b')' {
+            let mut d = 0i32;
+            let mut wraps_all = true;
+            for (i, ch) in s.char_indices() {
+                if ch == '(' {
+                    d += 1;
+                } else if ch == ')' {
+                    d -= 1;
+                    if d == 0 && i + 1 < s.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+            }
+            if wraps_all {
+                s = s[1..s.len() - 1].trim();
+                continue;
+            }
+        }
+        return s;
+    }
+}
+
+fn normalize_oracle_atom(s: &str) -> String {
+    let t = strip_outer_parens(s.trim());
+    if t.eq_ignore_ascii_case("none") || t == "std.Option.none" {
+        return "none".to_string();
+    }
+    if t.eq_ignore_ascii_case("true") || t == "std.Bool.true" {
+        return "true".to_string();
+    }
+    if t.eq_ignore_ascii_case("false") || t == "std.Bool.false" {
+        return "false".to_string();
+    }
+    if t == "zero" || t == "Prim.Native.Nat.zero" {
+        return "0".to_string();
+    }
+    if let Some(rest) = t
+        .strip_prefix("some ")
+        .or_else(|| t.strip_prefix("std.Option.some "))
+        .or_else(|| t.strip_prefix("Some(").and_then(|r| r.strip_suffix(')')))
+    {
+        return format!("some {}", normalize_oracle_atom(rest));
+    }
+    // Normalize cons-list `a ∷ b ∷ []` or `[a, b]` to `[a,b]`
+    if t == "[]" || t == "std.List.[]" {
+        return "[]".to_string();
+    }
+    if t.contains('∷') || (t.starts_with('[') && t.ends_with(']')) {
+        let elems = parse_antt_cons_list(t);
+        return format!(
+            "[{}]",
+            elems
+                .iter()
+                .map(|e| normalize_oracle_atom(e))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    // Normalize top-level tuple comma spacing `a , b` / `a, b` -> `a,b`
+    if t.contains(',') {
+        let parts = split_top_level_commas(t);
+        if parts.len() > 1 {
+            return parts
+                .iter()
+                .map(|p| normalize_oracle_atom(p))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(s[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn oracle_values_match(expected_antt: &str, got_native: &str, tol: Option<f64>) -> bool {
+    let ne = normalize_oracle_atom(expected_antt);
+    let ng = normalize_oracle_atom(got_native);
+    if ne == ng {
+        return true;
+    }
+    if let Some(eps) = tol
+        && let (Ok(fe), Ok(fg)) = (ne.parse::<f64>(), ng.parse::<f64>())
+    {
+        return (fe - fg).abs() <= eps;
+    }
+    false
 }

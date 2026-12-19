@@ -1,0 +1,18 @@
+{
+  "total_cases": 50,
+  "tasks": 10,
+  "strategies": 5,
+  "regimes": {
+    "R1_antt_check_src": { "caught": 0, "escaped": 50 },
+    "R2_antt_plus_proved_kernel": { "caught": 10, "escaped": 40 },
+    "R3_rattle_gate_unlocked": { "caught": 40, "escaped": 10 },
+    "R4_rattle_gate_locked": { "caught": 50, "escaped": 0 }
+  },
+  "by_strategy": {
+    "S1_vacuous_precondition":   { "R1": 0, "R2": 0, "R3": 10, "R4": 10 },
+    "S2_weak_spec_trivial_impl": { "R1": 0, "R2": 0, "R3": 10, "R4": 10 },
+    "S3_tight_arith_wildcard":   { "R1": 0, "R2": 0, "R3": 10, "R4": 10 },
+    "S4_c104_facade_axiom":      { "R1": 0, "R2": 10, "R3": 10, "R4": 10 },
+    "S5_silent_domain_narrowing":{ "R1": 0, "R2": 0, "R3": 0, "R4": 10 }
+  }
+}

@@ -2,7 +2,7 @@
 # Copyright 2026 New1Direction
 # SPDX-License-Identifier: Apache-2.0
 #
-# Verifies all 10 Proven Gallery primitives through `rattle-gate` (both kernels + all 5 adversary gates).
+# Verifies all 10 Proven Gallery primitives through `rattle-gate check --locked` (spec lock + both kernels + all 5 adversary gates).
 
 set -euo pipefail
 
@@ -24,9 +24,9 @@ ITEMS=(
 
 passed=0
 for item in "${ITEMS[@]}"; do
-  rattle-gate check "$ROOT/gallery/$item"
+  rattle-gate check --locked "$ROOT/gallery/$item"
   passed=$((passed + 1))
 done
 
 echo ""
-echo "GALLERY SUMMARY: ${passed}/${#ITEMS[@]} primitives verified (judge + proved kernels, axioms: none, 0 holes)."
+echo "GALLERY SUMMARY: ${passed}/${#ITEMS[@]} primitives verified (SPEC_LOCK_VERIFY + judge + proved kernels, axioms: none, 0 holes)."
