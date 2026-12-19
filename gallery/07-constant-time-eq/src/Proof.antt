@@ -1,0 +1,48 @@
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+from gallery_ct_eq.Impl use ct_eq, ct_steps, diff_byte, diff_sum, same_len
+
+same_len_refl : (xs : List ℕ) → same_len xs xs ≡ true
+unfolding same_len
+same_len_refl [] = refl
+same_len_refl (_ ∷ xs) = same_len_refl xs
+
+diff_sum_refl : (xs : List ℕ) → diff_sum xs xs ≡ 0
+unfolding diff_sum diff_byte
+diff_sum_refl [] = refl
+diff_sum_refl (x ∷ xs) = grind (diff_sum_refl xs)
+
+pub ct_eq_complete : (xs : List ℕ) → ct_eq xs xs ≡ true
+unfolding ct_eq
+ct_eq_complete xs = grind (same_len_refl xs, diff_sum_refl xs)
+
+pub ct_eq_sound : (xs ys : List ℕ) → ct_eq xs ys ≡ true → xs ≡ ys
+unfolding ct_eq same_len diff_sum diff_byte
+ct_eq_sound [] [] _ = refl
+ct_eq_sound [] (_ ∷ _) h = absurd (cc h)
+ct_eq_sound (_ ∷ _) [] h = absurd (cc h)
+ct_eq_sound (x ∷ xs) (y ∷ ys) h =
+    let head_eq : x ≡ y = grind in
+    let tail_ok : (same_len xs ys && eqb (diff_sum xs ys) 0) ≡ true = grind in
+    let tail_eq : xs ≡ ys = ct_eq_sound xs ys tail_ok in
+    rw (head_eq, tail_eq) refl
+
+pub ct_work_invariant :
+    (xs ys zs : List ℕ) → same_len ys zs ≡ true → ct_steps xs ys ≡ ct_steps xs zs
+unfolding same_len ct_steps
+ct_work_invariant [] _ _ _ = refl
+ct_work_invariant (_ ∷ _) [] [] _ = refl
+ct_work_invariant (_ ∷ _) [] (_ ∷ _) h = absurd (cc h)
+ct_work_invariant (_ ∷ _) (_ ∷ _) [] h = absurd (cc h)
+ct_work_invariant (_ ∷ xs) (_ ∷ ys) (_ ∷ zs) h =
+    ap (λ n. 1 + n) (ct_work_invariant xs ys zs h)
+
+unfoldable pub liveness_check : Bool
+unfolding ct_eq same_len diff_sum diff_byte ct_steps
+liveness_check =
+    ct_eq [ 10, 20, 30 ] [ 10, 20, 30 ]
+    && not (ct_eq [ 10, 20, 30 ] [ 10, 99, 30 ])
+    && eqb (ct_steps [ 10, 20, 30 ] [ 0, 20, 30 ]) (ct_steps [ 10, 20, 30 ] [ 10, 20, 99 ])

@@ -1,0 +1,15 @@
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn encode_sextets(b0: u8, b1: u8, b2: u8) -> (u8, u8, u8, u8)
+    ensures {
+        result.0 < 64 × result.1 < 64 × result.2 < 64 × result.3 < 64
+    }
+{
+    (
+        b0 >> 2,
+        ((b0 & 0x03) << 4) | (b1 >> 4),
+        ((b1 & 0x0f) << 2) | (b2 >> 6),
+        b2 & 0x3f,
+    )
+}

@@ -1,0 +1,20 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use leb
+from std.Bool use cond
+from std.Option use Option, none, some
+
+unfoldable pub checked_add : ℕ → ℕ → ℕ → Option ℕ
+checked_add max_word a b = cond (leb (a + b) max_word) (some (a + b)) none
+
+unfoldable pub checked_sub : ℕ → ℕ → Option ℕ
+checked_sub a b = cond (leb b a) (some (a - b)) none
+
+unfoldable pub checked_midpoint : ℕ → ℕ → ℕ → Option ℕ
+checked_midpoint max_word lo hi =
+    elim (checked_sub hi lo) [
+      | none ↦ none
+      | some span ↦ checked_add max_word lo (span / 2)
+    ]
+
+unfoldable pub safe_mid : ℕ → ℕ → ℕ
+safe_mid lo hi = lo + (hi - lo) / 2

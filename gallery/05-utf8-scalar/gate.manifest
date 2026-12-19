@@ -1,0 +1,8 @@
+theorem = gallery_utf8.Proof.utf8_2byte_roundtrip
+theorem = gallery_utf8.Proof.utf8_rejects_overlong_slash
+theorem = gallery_utf8.Proof.utf8_rejects_overlong_3byte
+theorem = gallery_utf8.Proof.utf8_rejects_surrogates
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = allow_c0_overlong | src/Impl.antt |leb 194 b0|leb 192 b0
+mutant_reject = allow_3byte_overlong | src/Impl.antt |leb 2048 cp|true
+mutant_reject = allow_utf16_surrogates | src/Impl.antt |ltb cp 55296 || leb 57344 cp|true

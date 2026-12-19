@@ -1,0 +1,9 @@
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn metal_grid_tiles(total: usize, block: usize) -> usize
+    requires { 0 < block × total ≤ 1073741824 × block ≤ 1024 }
+    ensures { (total > 0 → 0 < result) × total ≤ result * block }
+{
+    (total + block - 1) / block
+}

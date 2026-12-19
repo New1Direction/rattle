@@ -1,0 +1,6 @@
+theorem = gallery_ct_eq.Proof.ct_eq_complete
+theorem = gallery_ct_eq.Proof.ct_eq_sound
+theorem = gallery_ct_eq.Proof.ct_work_invariant
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = one_sided_saturating_sub | src/Impl.antt |(a - b) + (b - a)|a - b
+mutant_reject = ignore_tail_diff | src/Impl.antt |diff_byte x y + diff_sum xs ys|diff_byte x y

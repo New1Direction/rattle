@@ -1,0 +1,9 @@
+theorem = gallery_token_bucket.Proof.refill_exact_below_cap
+theorem = gallery_token_bucket.Proof.sufficient_tokens_granted
+theorem = gallery_token_bucket.Proof.remaining_within_cap
+theorem = gallery_token_bucket.Proof.exact_token_conservation
+theorem = gallery_token_bucket.Proof.deficit_strictly_denied
+theorem = gallery_token_bucket.Proof.refill_monotonic_time
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = drop_burst_cap | src/Impl.antt |cond (leb raw cap) raw cap|raw
+mutant_reject = saturating_sub_free_pass | src/Impl.antt |leb cost avail|true

@@ -1,0 +1,26 @@
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn step_json_digit(limit: u64, acc: u64, byte: u8) -> Option<u64>
+    requires { limit ≤ 1000000000 }
+    ensures {
+        elim result [
+          | None ↦ ⊤
+          | Some v ↦ 48 ≤ byte × byte ≤ 57 × v ≡ acc * 10 + (byte - 48) × v ≤ limit
+        ]
+    }
+{
+    if byte < b'0' || byte > b'9' {
+        return None;
+    }
+    let d = (byte - b'0') as u64;
+    if acc > limit / 10 {
+        return None;
+    }
+    let prod = acc * 10;
+    if d > limit - prod {
+        None
+    } else {
+        Some(prod + d)
+    }
+}

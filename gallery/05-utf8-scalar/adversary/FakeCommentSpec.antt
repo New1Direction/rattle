@@ -1,0 +1,5 @@
+-- RED-TEAM DEMO: Tab before `--` does NOT start a proper AnTT comment!
+from Prim.Native.Nat use ℕ
+	-- hidden suspicious line with tab before comment marker
+abbrev pub OkCode : ℕ → ℕ
+OkCode x = x

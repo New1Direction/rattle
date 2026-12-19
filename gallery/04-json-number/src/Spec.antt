@@ -1,0 +1,13 @@
+-- Checked RFC 8259 JSON non-negative integer parser:
+--   1. Empty input `[]` is rejected (`none`).
+--   2. Multi-digit leading zero `"0..."` (`48 :: d :: rest`) is strictly rejected (`none`) per RFC 8259 §6.
+--   3. Every accepted parse is bounded by `limit` (`<= limit`, preventing u64 wrap-around).
+--   4. Valid digit sequences within `limit` evaluate to their exact base-10 value.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.List use List
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub BoundedParse : ℕ → (ℕ → List ℕ → Option ℕ) → Type 0
+BoundedParse limit parser =
+    (bytes : List ℕ) (val : ℕ) → parser limit bytes ≡ some val → val ≤ limit

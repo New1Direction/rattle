@@ -1,0 +1,14 @@
+-- Bounds-safe fixed-capacity modular ring buffer index discipline.
+-- Guarantees:
+--   1. Physical read/write slots are strictly `< cap` for any wrap-around state.
+--   2. Pushing onto a full buffer (`len == cap`) returns `none` (never overwrites unread elements).
+--   3. Distinct logical indices `i < j < cap` NEVER alias the same physical slot `(head + i) % cap`.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+
+pub record RingState : Type 0 where
+  pub head : ℕ
+  pub len : ℕ
+  pub cap : ℕ
+
+abbrev pub ValidRing : RingState → Type 0
+ValidRing r = (0 < r.cap) × (r.head < r.cap) × (r.len ≤ r.cap)

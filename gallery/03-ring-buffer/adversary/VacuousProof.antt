@@ -1,0 +1,10 @@
+-- RED-TEAM DEMO: Off-by-one precondition `r.cap <= r.len` combined with `r.len < r.cap`
+-- makes the theorem vacuously true for ANY broken ring buffer!
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌
+from gallery_ringbuf.Impl use write_slot
+from gallery_ringbuf.Spec use RingState
+
+pub vacuous_bounds : (r : RingState) → r.cap ≤ r.len → r.len < r.cap → write_slot r ≡ 999999
+unfolding write_slot
+vacuous_bounds r h1 h2 = absurd omega

@@ -1,0 +1,6 @@
+// RED-TEAM DEMO: Referencing `.new` inside `requires` makes a borrow precondition vacuous!
+pub fn bad_kernel_bound(out: &mut u32)
+    requires { (out).new < 256 }
+{
+    *out = 0;
+}

@@ -1,0 +1,9 @@
+-- Monotonic burst-capped token-bucket rate limiter:
+--   1. Burst cap invariant: available & remaining tokens NEVER exceed `capacity`.
+--   2. Exact conservation: when granted (`some rem`), `rem + cost == refilled`.
+--   3. Denial under deficit: when `refilled < cost`, request is strictly denied (`none`).
+--   4. Monotonicity: longer elapsed time never yields fewer available tokens.
+from Prim.Native.Nat use ℕ, ◌≤◌
+
+abbrev pub WithinBurstCap : ℕ → ℕ → Type 0
+WithinBurstCap cap tokens = tokens ≤ cap

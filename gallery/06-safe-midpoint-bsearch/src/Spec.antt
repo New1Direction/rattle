@@ -1,0 +1,9 @@
+-- Overflow-safe binary-search midpoint (`lo + (hi - lo) / 2`) vs Joshua Bloch's `(lo + hi) / 2` bug.
+-- Guarantees under any word ceiling `max_word` (`lo <= hi <= max_word`):
+--   1. No intermediate addition exceeds `max_word` (`checked_midpoint` always returns `some mid`).
+--   2. Strict interval shrinkage when `lo < hi`: `lo <= mid` AND `mid < hi` (so both `[lo, mid)` and `[mid+1, hi)` terminate).
+--   3. Exact agreement with mathematical floor-mean `(lo + hi) / 2`.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+
+abbrev pub ValidRange : ℕ → ℕ → ℕ → Type 0
+ValidRange max_word lo hi = (lo ≤ hi) × (hi ≤ max_word)

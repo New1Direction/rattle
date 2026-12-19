@@ -1,0 +1,17 @@
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn decode_utf8_2byte(b0: u8, b1: u8) -> Option<u32>
+    ensures {
+        elim result [
+          | None ↦ ⊤
+          | Some cp ↦ 128 ≤ cp × cp < 2048
+        ]
+    }
+{
+    if b0 < 0xC2 || b0 > 0xDF || (b1 & 0xC0) != 0x80 {
+        None
+    } else {
+        Some((((b0 - 0xC0) as u32) << 6) | ((b1 & 0x3F) as u32))
+    }
+}

@@ -1,0 +1,12 @@
+-- RED-TEAM DEMO: Only proving `m.lo <= m.hi` without `merge_exact_pointwise_union`
+-- lets `try_merge _ _ = some { lo = 0, hi = 0 }` pass!
+from Prim.Native.Nat use ◌≤◌
+from std.Option use some
+from std.Path use ◌≡◌
+from gallery_interval.Impl use try_merge
+from gallery_interval.Proof use merge_preserves_valid_span
+from gallery_interval.Spec use Span
+
+pub weak_only_ordered :
+    (a b m : Span) → a.lo ≤ a.hi → b.lo ≤ b.hi → try_merge a b ≡ some m → m.lo ≤ m.hi
+weak_only_ordered = merge_preserves_valid_span

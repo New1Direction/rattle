@@ -1,0 +1,23 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌
+from native.Bool use eqb, ltb
+from std.Bool use cond
+from std.Option use Option, none, some
+from gallery_ringbuf.Spec use RingState
+
+unfoldable pub write_slot : RingState → ℕ
+write_slot r = (r.head + r.len) % r.cap
+
+unfoldable pub slot_at : RingState → ℕ → ℕ
+slot_at r idx = (r.head + idx) % r.cap
+
+unfoldable pub try_push_state : RingState → Option RingState
+try_push_state r =
+    cond (ltb r.len r.cap)
+      (some (record r { len = r.len + 1 }))
+      none
+
+unfoldable pub try_pop_state : RingState → Option RingState
+try_pop_state r =
+    cond (eqb r.len 0)
+      none
+      (some (record r { head = (r.head + 1) % r.cap; len = r.len - 1 }))

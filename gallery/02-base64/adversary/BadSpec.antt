@@ -1,0 +1,10 @@
+-- RED-TEAM DEMO: Pattern wildcard capture `some PAD` silently binds `PAD` to ANY `some x`!
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+
+PAD : ℕ
+PAD = 61
+
+abbrev pub IsPadChar : Option ℕ → Bool
+IsPadChar x = elim x [ none ↦ false | some PAD ↦ true ]

@@ -1,0 +1,7 @@
+theorem = gallery_interval.Proof.touching_or_overlapping_merges
+theorem = gallery_interval.Proof.merge_preserves_valid_span
+theorem = gallery_interval.Proof.merge_exact_pointwise_union
+theorem = gallery_interval.Proof.separated_spans_do_not_merge
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = bridge_disjoint_gap | src/Impl.antt |leb a.lo b.hi && leb b.lo a.hi|true
+mutant_reject = miss_touching_boundary | src/Impl.antt |leb a.lo b.hi|ltb a.lo b.hi

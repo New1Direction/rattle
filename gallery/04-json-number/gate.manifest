@@ -1,0 +1,9 @@
+theorem = gallery_json_num.Proof.rejects_empty
+theorem = gallery_json_num.Proof.rejects_leading_zero
+theorem = gallery_json_num.Proof.step_digit_bounded
+theorem = gallery_json_num.Proof.two_digit_exact
+theorem = gallery_json_num.Proof.step_rejects_overflow
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = allow_leading_zero | src/Impl.antt |eqb b0 48|false
+mutant_reject = skip_overflow_bound | src/Impl.antt |leb next limit|true
+mutant_reject = wrong_radix_8 | src/Impl.antt |acc * 10|acc * 8

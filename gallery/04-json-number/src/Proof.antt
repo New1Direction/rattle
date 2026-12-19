@@ -1,0 +1,50 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from gallery_json_num.Impl use is_ascii_digit, parse_json_nat, parse_tail, step_digit
+
+pub digit_range_exact :
+    (b : ℕ) → (48 ≤ b → b ≤ 57 → is_ascii_digit b ≡ true) × (b < 48 → is_ascii_digit b ≡ false)
+unfolding is_ascii_digit
+digit_range_exact b = (λ h1 h2. grind, λ hlt. grind)
+
+pub rejects_empty : (limit : ℕ) → parse_json_nat limit [] ≡ none
+unfolding parse_json_nat
+rejects_empty _ = refl
+
+pub rejects_leading_zero :
+    (limit b1 : ℕ) (rest : List ℕ) → parse_json_nat limit (48 ∷ b1 ∷ rest) ≡ none
+unfolding parse_json_nat
+rejects_leading_zero _ _ _ = refl
+
+pub step_digit_bounded :
+    (limit acc b next : ℕ) → step_digit limit acc b ≡ some next → next ≤ limit
+unfolding step_digit is_ascii_digit
+step_digit_bounded limit acc b next h = grind
+
+pub two_digit_exact :
+    (limit d1 d0 : ℕ) → 1 ≤ d1 → d1 ≤ 9 → d0 ≤ 9 → d1 * 10 + d0 ≤ limit
+    → parse_json_nat limit [ 48 + d1, 48 + d0 ] ≡ some (d1 * 10 + d0)
+unfolding parse_json_nat parse_tail step_digit is_ascii_digit
+two_digit_exact limit d1 d0 h1 h2 h3 hlim = grind
+
+pub step_rejects_overflow :
+    (limit acc d : ℕ) → d ≤ 9 → limit < acc * 10 + d
+    → step_digit limit acc (48 + d) ≡ none
+unfolding step_digit is_ascii_digit
+step_rejects_overflow limit acc d hd hover = grind
+
+abbrev opt_eq : Option ℕ → Option ℕ → Bool
+opt_eq (some a) (some b) = eqb a b
+opt_eq none none = true
+opt_eq _ _ = false
+
+unfoldable pub liveness_check : Bool
+unfolding parse_json_nat parse_tail step_digit is_ascii_digit
+liveness_check =
+    opt_eq (parse_json_nat 255 [ 52, 50 ]) (some 42)
+    && opt_eq (parse_json_nat 255 [ 48, 55 ]) none
+    && opt_eq (parse_json_nat 255 [ 51, 48, 48 ]) none

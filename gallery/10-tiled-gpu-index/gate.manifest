@@ -1,0 +1,7 @@
+theorem = gallery_tiled_gpu.Proof.tiled_covers_every_element
+theorem = gallery_tiled_gpu.Proof.tiled_unique_thread_coords
+theorem = gallery_tiled_gpu.Proof.tail_mask_exact
+theorem = gallery_tiled_gpu.Proof.ceil_grid_covers_and_is_tight
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = floor_div_drops_tail | src/Impl.antt |(total + block - 1) / block|total / block
+mutant_reject = off_by_one_tail_oob | src/Impl.antt |ltb (linear_idx tile lane block) total|native.Bool.leb (linear_idx tile lane block) total

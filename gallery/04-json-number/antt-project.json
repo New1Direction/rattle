@@ -1,0 +1,8 @@
+{
+  "name": "gallery_json_num",
+  "mounts": {
+    "std": "../../antt/lib",
+    "native": "../../antt/lib/native"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

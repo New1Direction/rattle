@@ -1,0 +1,8 @@
+{
+  "name": "gallery_ct_eq",
+  "mounts": {
+    "std": "../../antt/lib",
+    "native": "../../antt/lib/native"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

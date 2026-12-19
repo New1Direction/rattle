@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1
+# Copyright 2026 New1Direction
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fast, lightweight (<4 GiB RAM) `linux/amd64` container for AnTT + `rattle-gate` + prebuilt `rattle`.
+# Works immediately on Apple Silicon Macs (via OrbStack / Colima / Docker Desktop Rosetta 2) and Linux!
+#
+# Build right now (AnTT + rattle-gate + gallery, no 32 GiB bootstrap needed):
+#   docker build --platform linux/amd64 -f docker/Dockerfile.runtime -t rattle-gate:local .
+
+FROM --platform=linux/amd64 rust:1-bookworm AS builder
+
+WORKDIR /src
+COPY Cargo.toml* .gitattributes ./
+COPY antt ./antt
+COPY tools/rattle-gate ./tools/rattle-gate
+
+# Ignore any pinned nightly in antt/rust-toolchain.toml if building on stock stable `rust:1-bookworm`
+RUN rm -f antt/rust-toolchain.toml \
+    && cd antt && cargo build --release -p antt -p antt-core \
+    && cd /src/tools/rattle-gate && cargo build --release
+
+FROM --platform=linux/amd64 debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash ca-certificates git python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /src/antt/target/release/antt /usr/local/bin/antt
+COPY --from=builder /src/antt/target/release/antt-core /usr/local/bin/antt-core
+COPY --from=builder /src/tools/rattle-gate/target/release/rattle-gate /usr/local/bin/rattle-gate
+COPY antt/lib /opt/rattle/antt/lib
+COPY gallery /opt/rattle/gallery
+COPY HOLES.md /opt/rattle/HOLES.md
+
+ENV ANTT_ROOT=/opt/rattle/antt
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/rattle-gate"]
+CMD ["doctor"]

@@ -1,0 +1,8 @@
+-- RED-TEAM DEMO: Only proving `lo <= safe_mid lo hi` (forgetting `safe_mid lo hi < hi`)
+-- allows `safe_mid lo hi = hi`, which infinite-loops `[lo, mid)` binary search!
+from Prim.Native.Nat use ℕ, ◌≤◌
+from gallery_bsearch.Impl use safe_mid
+
+pub only_lower_bound : (lo hi : ℕ) → lo ≤ hi → lo ≤ safe_mid lo hi
+unfolding safe_mid
+only_lower_bound lo hi _ = omega

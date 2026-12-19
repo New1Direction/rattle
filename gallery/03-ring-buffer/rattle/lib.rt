@@ -1,0 +1,14 @@
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn ring_slot(head: usize, offset: usize, cap: usize) -> usize
+    requires { 0 < cap × head < cap × offset < cap }
+    ensures { result < cap × result ≡ (head + offset) % cap }
+{
+    let left = cap - head;
+    if offset < left {
+        head + offset
+    } else {
+        offset - left
+    }
+}

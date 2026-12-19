@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Copyright 2026 New1Direction
+# SPDX-License-Identifier: Apache-2.0
+#
+# Runs rattle or rattle-gate inside the linux/amd64 Docker container (ghcr.io/new1direction/rattle:latest),
+# mounting the current working directory at /work (Apple Silicon Rosetta 2 / Linux compatible).
+
+set -euo pipefail
+
+IMAGE="${RATTLE_DOCKER_IMAGE:-ghcr.io/new1direction/rattle:latest}"
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo 'rattle-docker: docker not found on PATH (install OrbStack, Colima, or Docker Desktop).' >&2
+  exit 2
+fi
+
+if ! docker info >/dev/null 2>&1; then
+  echo 'rattle-docker: Docker daemon is not running (start OrbStack, "colima start --arch x86_64 --memory 8", or Docker Desktop).' >&2
+  exit 2
+fi
+
+exec docker run --rm -it \
+  --platform linux/amd64 \
+  -v "$PWD:/work" \
+  -w /work \
+  "$IMAGE" "$@"

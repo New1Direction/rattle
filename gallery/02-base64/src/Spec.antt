@@ -1,0 +1,18 @@
+-- RFC 4648 Base64 3-octet <-> 4-sextet codec and 64-character ASCII alphabet bijection.
+from Prim.Native.Nat use ℕ, ◌<◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+pub record Triplet : Type 0 where
+  pub b0 : ℕ
+  pub b1 : ℕ
+  pub b2 : ℕ
+
+pub record Quartet : Type 0 where
+  pub s0 : ℕ
+  pub s1 : ℕ
+  pub s2 : ℕ
+  pub s3 : ℕ
+
+abbrev pub AlphabetRoundtrip : (ℕ → ℕ) → (ℕ → Option ℕ) → Type 0
+AlphabetRoundtrip enc dec = (s : ℕ) → s < 64 → dec (enc s) ≡ some s

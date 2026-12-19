@@ -1,0 +1,13 @@
+-- Exact half-open interval `[lo, hi)` (`lo <= hi`) coalesce specification:
+--   1. Touching or overlapping intervals merge into `[min(alo, blo), max(ahi, bhi))` whose point
+--      membership `in_span x` is IDENTICAL for EVERY `x : ℕ` to `in_span x a || in_span x b`
+--      (neither drops boundary points nor bridges a gap between disjoint spans!).
+--   2. Strictly separated intervals (`ahi < blo` or `bhi < alo`) return `none`.
+from Prim.Native.Nat use ℕ, ◌≤◌
+
+pub record Span : Type 0 where
+  pub lo : ℕ
+  pub hi : ℕ
+
+abbrev pub ValidSpan : Span → Type 0
+ValidSpan s = s.lo ≤ s.hi

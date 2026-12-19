@@ -1,0 +1,8 @@
+{
+  "name": "gallery_varint",
+  "mounts": {
+    "std": "../../antt/lib",
+    "native": "../../antt/lib/native"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

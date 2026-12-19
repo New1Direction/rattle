@@ -1,0 +1,11 @@
+-- RED-TEAM DEMO: Weak spec/proof that only proves `decode_varint [] == none`,
+-- letting `encode_varint _ = []` and `decode_varint _ = none` pass!
+from Prim.Native.Nat use ℕ
+from std.List use []
+from std.Option use none
+from std.Path use refl, ◌≡◌
+from gallery_varint.Impl use decode_varint
+
+pub weak_only_empty : (n : ℕ) → decode_varint [] ≡ none
+unfolding decode_varint
+weak_only_empty _ = refl

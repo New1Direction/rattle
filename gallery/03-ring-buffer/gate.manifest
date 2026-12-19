@@ -1,0 +1,11 @@
+theorem = gallery_ringbuf.Proof.slot_at_in_bounds_and_wraps
+theorem = gallery_ringbuf.Proof.write_slot_matches_len
+theorem = gallery_ringbuf.Proof.push_full_rejected
+theorem = gallery_ringbuf.Proof.push_has_room_succeeds
+theorem = gallery_ringbuf.Proof.pop_empty_rejected
+theorem = gallery_ringbuf.Proof.pop_nonempty_succeeds_in_bounds
+theorem = gallery_ringbuf.Proof.live_slots_never_alias
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = overwrite_when_full | src/Impl.antt |ltb r.len r.cap|true
+mutant_reject = unmodded_write_slot | src/Impl.antt |(r.head + r.len) % r.cap|r.head + r.len
+mutant_reject = unmodded_pop_head | src/Impl.antt |(r.head + 1) % r.cap|r.head + 1

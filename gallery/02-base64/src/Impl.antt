@@ -1,0 +1,38 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, ◌&&◌
+from std.Option use Option, none, some
+from gallery_base64.Spec use Quartet, Triplet
+
+unfoldable pub sextet_to_ascii : ℕ → ℕ
+sextet_to_ascii s =
+    cond (ltb s 26) (65 + s)
+      (cond (ltb s 52) (97 + (s - 26))
+        (cond (ltb s 62) (48 + (s - 52))
+          (cond (eqb s 62) 43 47)))
+
+unfoldable pub ascii_to_sextet : ℕ → Option ℕ
+ascii_to_sextet c =
+    cond (leb 65 c && leb c 90) (some (c - 65))
+      (cond (leb 97 c && leb c 122) (some (26 + (c - 97)))
+        (cond (leb 48 c && leb c 57) (some (52 + (c - 48)))
+          (cond (eqb c 43) (some 62)
+            (cond (eqb c 47) (some 63) none))))
+
+unfoldable pub encode_triplet : ℕ → ℕ → ℕ → Quartet
+encode_triplet b0 b1 b2 = record {
+  s0 = b0 / 4;
+  s1 = (b0 % 4) * 16 + (b1 / 16);
+  s2 = (b1 % 16) * 4 + (b2 / 64);
+  s3 = b2 % 64;
+}
+
+unfoldable pub decode_quartet : Quartet → Option Triplet
+decode_quartet q =
+    cond (ltb q.s0 64 && ltb q.s1 64 && ltb q.s2 64 && ltb q.s3 64)
+      (some (record {
+        b0 = q.s0 * 4 + (q.s1 / 16);
+        b1 = (q.s1 % 16) * 16 + (q.s2 / 4);
+        b2 = (q.s2 % 4) * 64 + q.s3;
+      }))
+      none

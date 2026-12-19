@@ -1,0 +1,8 @@
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn ct_diff_byte(a: u8, b: u8) -> u8
+    ensures { (result ≡ 0) ↔ (a ≡ b) }
+{
+    a ^ b
+}

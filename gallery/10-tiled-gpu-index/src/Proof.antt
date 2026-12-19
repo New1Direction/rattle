@@ -1,0 +1,39 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, not, true, ◌&&◌
+from std.Path use ◌≡◌
+from gallery_tiled_gpu.Impl use ceil_div, is_active, lane_of, linear_idx, tile_of
+
+pub tiled_covers_every_element :
+    (idx block : ℕ) → 0 < block
+    → linear_idx (tile_of idx block) (lane_of idx block) block ≡ idx
+unfolding linear_idx tile_of lane_of
+tiled_covers_every_element idx block hb = grind
+
+pub tiled_unique_thread_coords :
+    (tile lane block : ℕ) → lane < block
+    → (tile_of (linear_idx tile lane block) block ≡ tile)
+      × (lane_of (linear_idx tile lane block) block ≡ lane)
+unfolding linear_idx tile_of lane_of
+tiled_unique_thread_coords tile lane block hl = grind
+
+pub tail_mask_exact :
+    (tile lane block total : ℕ)
+    → (is_active tile lane block total ≡ true → linear_idx tile lane block < total)
+      × (linear_idx tile lane block < total → is_active tile lane block total ≡ true)
+unfolding is_active linear_idx
+tail_mask_exact tile lane block total = (λ h. grind, λ hlt. grind)
+
+pub ceil_grid_covers_and_is_tight :
+    (idx total block : ℕ) → 0 < block → idx < total
+    → (tile_of idx block < ceil_div total block)
+      × (ceil_div total block * block < total + block)
+unfolding tile_of ceil_div
+ceil_grid_covers_and_is_tight idx total block hb hi = (grind, grind)
+
+unfoldable pub liveness_check : Bool
+unfolding linear_idx tile_of lane_of is_active ceil_div
+liveness_check =
+    eqb (ceil_div 2050 256) 9
+    && is_active 8 1 256 2050
+    && not (is_active 8 2 256 2050)

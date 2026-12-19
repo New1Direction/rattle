@@ -1,0 +1,6 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, ltb
+from std.Bool use Bool, ◌&&◌, ◌||◌
+
+abbrev pub IsUnicodeScalar16 : ℕ → Bool
+IsUnicodeScalar16 cp = ltb cp 55296 || (leb 57344 cp && ltb cp 65536)

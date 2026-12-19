@@ -1,0 +1,36 @@
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from gallery_base64.Impl use ascii_to_sextet, decode_quartet, encode_triplet, sextet_to_ascii
+from gallery_base64.Spec use Triplet
+
+pub alphabet_roundtrip : (s : ℕ) → s < 64 → ascii_to_sextet (sextet_to_ascii s) ≡ some s
+unfolding sextet_to_ascii ascii_to_sextet
+alphabet_roundtrip s h = grind
+
+pub alphabet_rejects_whitespace : ascii_to_sextet 32 ≡ none
+unfolding ascii_to_sextet
+alphabet_rejects_whitespace = std.Path.refl
+
+pub triplet_roundtrip :
+    (b0 b1 b2 : ℕ) → b0 < 256 → b1 < 256 → b2 < 256
+    → decode_quartet (encode_triplet b0 b1 b2) ≡ some (record { b0 = b0; b1 = b1; b2 = b2 })
+unfolding encode_triplet decode_quartet
+triplet_roundtrip b0 b1 b2 h0 h1 h2 = grind
+
+abbrev trip_ok : Option Triplet → ℕ → ℕ → ℕ → Bool
+trip_ok (some t) a b c = eqb t.b0 a && eqb t.b1 b && eqb t.b2 c
+trip_ok none _ _ _ = false
+
+unfoldable pub liveness_check : Bool
+unfolding encode_triplet decode_quartet sextet_to_ascii
+liveness_check =
+    -- "Man" (77, 97, 110) -> "TWFu" (19='T'=84, 22='W'=87, 5='F'=70, 46='u'=117)
+    let q = encode_triplet 77 97 110 in
+    eqb (sextet_to_ascii q.s0) 84
+    && eqb (sextet_to_ascii q.s1) 87
+    && eqb (sextet_to_ascii q.s2) 70
+    && eqb (sextet_to_ascii q.s3) 117
+    && trip_ok (decode_quartet q) 77 97 110

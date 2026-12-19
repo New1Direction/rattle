@@ -1,0 +1,9 @@
+-- Tail-safe 1D/2D Tiled GPU / Metal threadgroup index mapping (used in fused decode & RL kernels):
+--   1. Surjective & reversible coverage: `linear_idx (tile_of i B) (lane_of i B) B == i` for all `i`.
+--   2. Unique thread ownership (no write races): `tile_of (linear_idx t l B) B == t` and `lane_of == l` (`l < B`).
+--   3. Tail-mask memory safety: `is_active t l B N == true` guarantees `linear_idx t l B < N` (zero OOB reads/writes).
+--   4. Grid sizing adequacy: `num_tiles N B = (N + B - 1) / B` covers every index `i < N` (`tile_of i B < num_tiles N B`).
+from Prim.Native.Nat use ℕ, ◌<◌
+
+abbrev pub ValidLane : ℕ → ℕ → Type 0
+ValidLane block lane = lane < block

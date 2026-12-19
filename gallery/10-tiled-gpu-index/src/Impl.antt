@@ -1,0 +1,18 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use ltb
+from std.Bool use Bool
+
+unfoldable pub linear_idx : ℕ → ℕ → ℕ → ℕ
+linear_idx tile lane block = tile * block + lane
+
+unfoldable pub tile_of : ℕ → ℕ → ℕ
+tile_of idx block = idx / block
+
+unfoldable pub lane_of : ℕ → ℕ → ℕ
+lane_of idx block = idx % block
+
+unfoldable pub is_active : ℕ → ℕ → ℕ → ℕ → Bool
+is_active tile lane block total = ltb (linear_idx tile lane block) total
+
+unfoldable pub ceil_div : ℕ → ℕ → ℕ
+ceil_div total block = (total + block - 1) / block

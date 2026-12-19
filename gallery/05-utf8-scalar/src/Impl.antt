@@ -1,0 +1,29 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub is_cont : ℕ → Bool
+is_cont b = leb 128 b && ltb b 192
+
+unfoldable pub encode_utf8_2 : ℕ → List ℕ
+encode_utf8_2 cp = [ 192 + (cp / 64), 128 + (cp % 64) ]
+
+unfoldable pub decode_utf8 : List ℕ → Option ℕ
+decode_utf8 [] = none
+decode_utf8 (b0 ∷ []) = cond (ltb b0 128) (some b0) none
+decode_utf8 (b0 ∷ b1 ∷ []) =
+    -- RFC 3629: lead byte MUST be 0xC2..=0xDF (194..223); 0xC0/0xC1 are overlong!
+    cond (leb 194 b0 && ltb b0 224 && is_cont b1)
+      (some ((b0 - 192) * 64 + (b1 - 128)))
+      none
+decode_utf8 (b0 ∷ b1 ∷ b2 ∷ []) =
+    cond (leb 224 b0 && ltb b0 240 && is_cont b1 && is_cont b2)
+      (let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128) in
+       -- Must be >= 0x800 (2048) and outside UTF-16 surrogate range 0xD800..=0xDFFF (55296..57343)
+       cond (leb 2048 cp && (ltb cp 55296 || leb 57344 cp))
+         (some cp)
+         none)
+      none
+decode_utf8 (_ ∷ _ ∷ _ ∷ _ ∷ _) = none

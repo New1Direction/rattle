@@ -1,0 +1,25 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+unfoldable pub diff_byte : ℕ → ℕ → ℕ
+diff_byte a b = (a - b) + (b - a)
+
+unfoldable pub same_len : List ℕ → List ℕ → Bool
+same_len [] [] = true
+same_len (_ ∷ xs) (_ ∷ ys) = same_len xs ys
+same_len _ _ = false
+
+unfoldable pub diff_sum : List ℕ → List ℕ → ℕ
+diff_sum [] [] = 0
+diff_sum (x ∷ xs) (y ∷ ys) = diff_byte x y + diff_sum xs ys
+diff_sum _ _ = 1
+
+unfoldable pub ct_eq : List ℕ → List ℕ → Bool
+ct_eq xs ys = same_len xs ys && eqb (diff_sum xs ys) 0
+
+unfoldable pub ct_steps : List ℕ → List ℕ → ℕ
+ct_steps [] _ = 0
+ct_steps (_ ∷ _) [] = 0
+ct_steps (_ ∷ xs) (_ ∷ ys) = 1 + ct_steps xs ys

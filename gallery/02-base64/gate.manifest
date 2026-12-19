@@ -1,0 +1,5 @@
+theorem = gallery_base64.Proof.alphabet_roundtrip
+theorem = gallery_base64.Proof.triplet_roundtrip
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = drop_Z_upper_bound | src/Impl.antt |leb c 90|leb c 89
+mutant_reject = corrupt_s2_shift | src/Impl.antt |(b1 % 16) * 4|(b1 % 16) * 8

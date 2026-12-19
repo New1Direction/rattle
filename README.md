@@ -1,6 +1,20 @@
-# Rattle
+# Rattle (Hardened macOS / Apple Silicon Fork + `rattle-gate`)
 
-Research preview. Not maintained and not accepting contributions.
+> [!TIP]
+> **What's new in this fork (`New1Direction/rattle`):**
+> - **One-command native setup (`./install.sh` + [`docker/`](docker/README.md)):** Full Apple Silicon / macOS & Linux support for **AnTT** (`antt` + `antt-core --kernel proved`, Mach-O `LC_UUID` 30–50× declaration cache, and lock-free `--process-memory` OOM guard) plus containerized `linux/amd64` `.rt` support.
+> - **[`rattle-gate`](tools/rattle-gate/src/main.rs):** Clean-room dual-kernel verifier (`judge` + Aeneas/Lean `proved`) and 5-gate specification adversary that tries to prove `⊥` from preconditions, swaps implementations for trivial/domain mutants, scans for contract/parser illusions (`some LIMIT`, `\t--`, `.new` in `requires`), and evaluates normal-form liveness witnesses.
+> - **[Proven Gallery (`gallery/`)](gallery/README.md):** 10 self-contained, zero-axiom verified systems primitives (`varint`, `base64`, `ring-buffer`, `json-number`, `utf8-scalar`, `safe-midpoint-bsearch`, `constant-time-eq`, `token-bucket`, `interval-merge`, `tiled-gpu-index`), each passing `antt-core --kernel both` and `rattle-gate`.
+> - **[Holes Log (`HOLES.md`)](HOLES.md):** Writeups and runnable PoCs (`./holes/run_pocs.sh`) for 4 closed engine/repo holes (`C116`/`E280`, `C93-a`, `C93-b`, `logic/floats`) and 6 specification/contract vacuity classes caught by `rattle-gate`.
+>
+> ```sh
+> ./install.sh
+> rattle-gate check gallery/01-varint
+> ./gallery/verify_all.sh
+> ./holes/run_pocs.sh
+> ```
+
+Upstream notice: Research preview. Not maintained and not accepting contributions.
 
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.

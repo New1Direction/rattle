@@ -1,0 +1,9 @@
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn safe_midpoint(lo: u32, hi: u32) -> u32
+    requires { lo < hi }
+    ensures { lo ≤ result × result < hi × result ≡ (lo + hi) / 2 }
+{
+    lo + (hi - lo) / 2
+}

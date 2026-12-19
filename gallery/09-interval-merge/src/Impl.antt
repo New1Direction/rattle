@@ -1,0 +1,20 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, ◌&&◌
+from std.Option use Option, none, some
+from gallery_interval.Spec use Span
+
+unfoldable pub in_span : ℕ → Span → Bool
+in_span x s = leb s.lo x && ltb x s.hi
+
+unfoldable pub min2 : ℕ → ℕ → ℕ
+min2 a b = cond (leb a b) a b
+
+unfoldable pub max2 : ℕ → ℕ → ℕ
+max2 a b = cond (leb a b) b a
+
+unfoldable pub try_merge : Span → Span → Option Span
+try_merge a b =
+    cond (leb a.lo b.hi && leb b.lo a.hi)
+      (some (record { lo = min2 a.lo b.lo; hi = max2 a.hi b.hi }))
+      none

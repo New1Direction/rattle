@@ -1,0 +1,17 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub encode_varint : ℕ → List ℕ
+encode_varint n = cond (ltb n 128) [ n ] [ (n % 128) + 128, n / 128 ]
+
+unfoldable pub decode_varint : List ℕ → Option ℕ
+decode_varint [] = none
+decode_varint (b0 ∷ []) = cond (ltb b0 128) (some b0) none
+decode_varint (b0 ∷ b1 ∷ []) =
+    cond (leb 128 b0 && ltb b0 256 && leb 1 b1 && ltb b1 128)
+      (some ((b0 - 128) + b1 * 128))
+      none
+decode_varint (_ ∷ _ ∷ _ ∷ _) = none

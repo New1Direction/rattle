@@ -1,0 +1,49 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from gallery_interval.Impl use in_span, max2, min2, try_merge
+from gallery_interval.Spec use Span
+
+pub touching_or_overlapping_merges :
+    (a b : Span) → a.lo ≤ b.hi → b.lo ≤ a.hi
+    → try_merge a b ≡ some (record { lo = min2 a.lo b.lo; hi = max2 a.hi b.hi })
+unfolding try_merge
+touching_or_overlapping_merges a b h1 h2 = grind
+
+pub merge_preserves_valid_span :
+    (a b m : Span) → a.lo ≤ a.hi → b.lo ≤ b.hi
+    → try_merge a b ≡ some m
+    → m.lo ≤ m.hi
+unfolding try_merge min2 max2
+merge_preserves_valid_span a b m ha hb hm = grind
+
+pub merge_exact_pointwise_union :
+    (a b m : Span) (x : ℕ) → a.lo ≤ a.hi → b.lo ≤ b.hi
+    → try_merge a b ≡ some m
+    → in_span x m ≡ (in_span x a || in_span x b)
+unfolding try_merge min2 max2 in_span
+merge_exact_pointwise_union a b m x ha hb hm = grind
+
+pub separated_spans_do_not_merge :
+    (a b : Span) → a.hi < b.lo → try_merge a b ≡ none
+unfolding try_merge
+separated_spans_do_not_merge a b h = grind
+
+abbrev span_eq : Option Span → ℕ → ℕ → Bool
+span_eq (some s) l h = eqb s.lo l && eqb s.hi h
+span_eq none _ _ = false
+
+abbrev is_none_span : Option Span → Bool
+is_none_span none = true
+is_none_span (some _) = false
+
+unfoldable pub liveness_check : Bool
+unfolding try_merge min2 max2
+liveness_check =
+    let s1 : Span = record { lo = 2; hi = 6 } in
+    let s2 : Span = record { lo = 6; hi = 10 } in
+    let s3 : Span = record { lo = 12; hi = 15 } in
+    span_eq (try_merge s1 s2) 2 10
+    && is_none_span (try_merge s1 s3)

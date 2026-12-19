@@ -1,0 +1,53 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from gallery_token_bucket.Impl use refilled, try_consume
+
+pub refill_exact_below_cap :
+    (tok el rate cap : ℕ) → tok + el * rate ≤ cap
+    → refilled tok el rate cap ≡ tok + el * rate
+unfolding refilled
+refill_exact_below_cap tok el rate cap h = grind
+
+pub sufficient_tokens_granted :
+    (tok el rate cap cost : ℕ) → cost ≤ refilled tok el rate cap
+    → try_consume tok el rate cap cost ≡ some (refilled tok el rate cap - cost)
+unfolding try_consume
+sufficient_tokens_granted tok el rate cap cost h = grind
+
+pub remaining_within_cap :
+    (tok el rate cap cost rem : ℕ) → try_consume tok el rate cap cost ≡ some rem → rem ≤ cap
+unfolding try_consume refilled
+remaining_within_cap tok el rate cap cost rem h = grind
+
+pub exact_token_conservation :
+    (tok el rate cap cost rem : ℕ)
+    → try_consume tok el rate cap cost ≡ some rem
+    → rem + cost ≡ refilled tok el rate cap
+unfolding try_consume refilled
+exact_token_conservation tok el rate cap cost rem h = grind
+
+pub deficit_strictly_denied :
+    (tok el rate cap cost : ℕ)
+    → refilled tok el rate cap < cost
+    → try_consume tok el rate cap cost ≡ none
+unfolding try_consume refilled
+deficit_strictly_denied tok el rate cap cost h = grind
+
+pub refill_monotonic_time :
+    (tok t1 t2 rate cap : ℕ) → t1 ≤ t2 → refilled tok t1 rate cap ≤ refilled tok t2 rate cap
+unfolding refilled
+refill_monotonic_time tok t1 t2 rate cap h = grind
+
+abbrev opt_eq : Option ℕ → Option ℕ → Bool
+opt_eq (some a) (some b) = eqb a b
+opt_eq none none = true
+opt_eq _ _ = false
+
+unfoldable pub liveness_check : Bool
+unfolding try_consume refilled
+liveness_check =
+    opt_eq (try_consume 10 5 4 25 20) (some 5)
+    && opt_eq (try_consume 10 1 4 25 20) none

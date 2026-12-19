@@ -1,0 +1,5 @@
+-- RED-TEAM DEMO: Using `grind` inside a specification `abbrev` causes `STATIC_TRAP_SCAN` failure (`C116`)!
+from Prim.Native.Nat use ℕ, ◌≤◌
+
+abbrev pub BadAutoWitness : (n : ℕ) → n ≤ n
+BadAutoWitness n = grind

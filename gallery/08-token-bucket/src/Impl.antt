@@ -1,0 +1,14 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use leb
+from std.Bool use cond
+from std.Option use Option, none, some
+
+unfoldable pub refilled : ℕ → ℕ → ℕ → ℕ → ℕ
+refilled tokens elapsed rate cap =
+    let raw = tokens + elapsed * rate in
+    cond (leb raw cap) raw cap
+
+unfoldable pub try_consume : ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+try_consume tokens elapsed rate cap cost =
+    let avail = refilled tokens elapsed rate cap in
+    cond (leb cost avail) (some (avail - cost)) none

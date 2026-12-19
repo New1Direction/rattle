@@ -1,0 +1,11 @@
+-- RED-TEAM DEMO: Weak spec that only requires `ct_eq xs xs == true` (completeness without soundness)
+-- lets `ct_eq _ _ = true` pass!
+from Prim.Native.Nat use ℕ
+from std.Bool use true
+from std.List use List
+from std.Path use ◌≡◌
+from gallery_ct_eq.Impl use ct_eq
+from gallery_ct_eq.Proof use ct_eq_complete
+
+pub only_reflexive : (xs : List ℕ) → ct_eq xs xs ≡ true
+only_reflexive = ct_eq_complete

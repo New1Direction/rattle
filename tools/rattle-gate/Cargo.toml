@@ -1,0 +1,11 @@
+[package]
+name = "rattle-gate"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Clean-room dual-kernel verifier and specification adversary for Rattle and AnTT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+overflow-checks = true

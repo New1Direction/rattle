@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1
+# Copyright 2026 New1Direction
+# SPDX-License-Identifier: Apache-2.0
+#
+# Full x86-64 Linux bootstrap builder for Rattle + AnTT + rattle-gate.
+# NOTE: Running `./bootstrap.sh` from scratch requires an x86-64 machine (with AVX2) and >= 32 GiB RAM
+# (4-6 hours on 12 cores). Build this image ONCE on a Linux server/CI runner and publish the slim
+# runtime image (`Dockerfile.runtime`) to GHCR so macOS & laptop users pull in seconds (<4 GiB RAM).
+#
+# Build on a >=32 GiB x86-64 Linux host:
+#   docker build --platform linux/amd64 -f docker/Dockerfile.bootstrap -t ghcr.io/new1direction/rattle:bootstrap .
+
+FROM --platform=linux/amd64 ubuntu:24.04 AS bootstrap
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    build-essential \
+    ca-certificates \
+    coreutils \
+    curl \
+    gawk \
+    gcc \
+    git \
+    musl-tools \
+    pkg-config \
+    python3 \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Bazelisk as `bazel`
+RUN curl -fsSL https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64 \
+    -o /usr/local/bin/bazel && chmod +x /usr/local/bin/bazel
+
+# Install Rust + musl target required by rattle/bootstrap.sh
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH="/opt/cargo/bin:${PATH}"
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable \
+    && rustup target add x86_64-unknown-linux-musl
+
+WORKDIR /workspace/rattle-repo
+COPY . .
+
+# Build native AnTT (`antt` + `antt-core`) and `rattle-gate`
+RUN cd antt && cargo build --release -p antt -p antt-core && rm -rf target/debug
+RUN cd tools/rattle-gate && cargo build --release && rm -rf target/debug
+
+# Bootstrap self-hosted `rattle/build/rattle` (Stages 1..5, byte-for-byte O3 self-host match)
+RUN cd rattle && ./bootstrap.sh
+
+# Prebuild Rattle's standard library `.rti` interfaces so user crates check in seconds
+RUN cd rattle && bazel build --output_groups=code //library/{core,os,access,heap,global,alloc,std}
+
+RUN ln -sf /workspace/rattle-repo/antt/target/release/antt /usr/local/bin/antt \
+    && ln -sf /workspace/rattle-repo/antt/target/release/antt-core /usr/local/bin/antt-core \
+    && ln -sf /workspace/rattle-repo/tools/rattle-gate/target/release/rattle-gate /usr/local/bin/rattle-gate \
+    && ln -sf /workspace/rattle-repo/rattle/build/rattle /usr/local/bin/rattle
+
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/rattle"]

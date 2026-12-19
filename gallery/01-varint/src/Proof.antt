@@ -1,0 +1,33 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from gallery_varint.Impl use decode_varint, encode_varint
+
+pub varint_roundtrip : (n : ℕ) → n < 16384 → decode_varint (encode_varint n) ≡ some n
+unfolding encode_varint decode_varint
+varint_roundtrip n h = grind
+
+pub varint_rejects_overlong : (b0 : ℕ) → 128 ≤ b0 → b0 < 256 → decode_varint [ b0, 0 ] ≡ none
+unfolding decode_varint
+varint_rejects_overlong b0 h1 h2 = grind
+
+pub varint_canonical_reencode :
+    (b0 b1 n : ℕ) → 128 ≤ b0 → b0 < 256 → 1 ≤ b1 → b1 < 128
+    → decode_varint [ b0, b1 ] ≡ some n
+    → encode_varint n ≡ [ b0, b1 ]
+unfolding encode_varint decode_varint
+varint_canonical_reencode b0 b1 n h1 h2 h3 h4 hdec = grind
+
+abbrev opt_eq : Option ℕ → Option ℕ → Bool
+opt_eq (some a) (some b) = eqb a b
+opt_eq none none = true
+opt_eq _ _ = Bool.false
+
+unfoldable pub liveness_check : Bool
+unfolding encode_varint decode_varint
+liveness_check =
+    opt_eq (decode_varint (encode_varint 300)) (some 300)
+    && opt_eq (decode_varint [ 128, 0 ]) none

@@ -1,0 +1,46 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from gallery_utf8.Impl use decode_utf8, encode_utf8_2, is_cont
+
+pub cont_byte_iff :
+    (b : ℕ) → (128 ≤ b → b < 192 → is_cont b ≡ true) × (b < 128 → is_cont b ≡ false)
+unfolding is_cont
+cont_byte_iff b = (λ h1 h2. grind, λ hlt. grind)
+
+pub utf8_2byte_roundtrip :
+    (cp : ℕ) → 128 ≤ cp → cp < 2048 → decode_utf8 (encode_utf8_2 cp) ≡ some cp
+unfolding encode_utf8_2 decode_utf8 is_cont
+utf8_2byte_roundtrip cp h1 h2 = grind
+
+pub utf8_rejects_overlong_slash :
+    (b0 b1 : ℕ) → 192 ≤ b0 → b0 ≤ 193 → decode_utf8 [ b0, b1 ] ≡ none
+unfolding decode_utf8 is_cont
+utf8_rejects_overlong_slash b0 b1 h1 h2 = grind
+
+pub utf8_rejects_overlong_3byte :
+    (b1 b2 : ℕ) → 128 ≤ b1 → b1 < 160 → 128 ≤ b2 → b2 < 192
+    → decode_utf8 [ 224, b1, b2 ] ≡ none
+unfolding decode_utf8 is_cont
+utf8_rejects_overlong_3byte b1 b2 h1 h2 h3 h4 = grind
+
+pub utf8_rejects_surrogates :
+    (b1 b2 : ℕ) → 160 ≤ b1 → b1 < 192 → 128 ≤ b2 → b2 < 192
+    → decode_utf8 [ 237, b1, b2 ] ≡ none
+unfolding decode_utf8 is_cont
+utf8_rejects_surrogates b1 b2 h1 h2 h3 h4 = grind
+
+abbrev opt_eq : Option ℕ → Option ℕ → Bool
+opt_eq (some a) (some b) = eqb a b
+opt_eq none none = true
+opt_eq _ _ = false
+
+unfoldable pub liveness_check : Bool
+unfolding encode_utf8_2 decode_utf8 is_cont
+liveness_check =
+    opt_eq (decode_utf8 (encode_utf8_2 233)) (some 233)
+    && opt_eq (decode_utf8 [ 192, 175 ]) none
+    && opt_eq (decode_utf8 [ 237, 160, 128 ]) none

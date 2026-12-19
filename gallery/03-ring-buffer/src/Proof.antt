@@ -1,0 +1,62 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from gallery_ringbuf.Impl use slot_at, try_pop_state, try_push_state, write_slot
+from gallery_ringbuf.Spec use RingState
+
+pub slot_at_in_bounds_and_wraps :
+    (r : RingState) (idx : ℕ) → 0 < r.cap → r.head < r.cap → idx < r.cap
+    → (slot_at r idx < r.cap)
+      × (r.head + idx < r.cap → slot_at r idx ≡ r.head + idx)
+      × (r.cap ≤ r.head + idx → slot_at r idx + r.cap ≡ r.head + idx)
+unfolding slot_at
+slot_at_in_bounds_and_wraps r idx hc hh hi = (grind, λ hlt. grind, λ hge. grind)
+
+pub write_slot_matches_len :
+    (r : RingState) → 0 < r.cap → r.head < r.cap → r.len < r.cap
+    → (write_slot r < r.cap) × (write_slot r ≡ slot_at r r.len)
+unfolding write_slot slot_at
+write_slot_matches_len r hc hh hl = (grind, grind)
+
+pub push_full_rejected : (r : RingState) → r.len ≡ r.cap → try_push_state r ≡ none
+unfolding try_push_state
+push_full_rejected r h = grind
+
+pub push_has_room_succeeds :
+    (r : RingState) → r.len < r.cap
+    → try_push_state r ≡ some (record r { len = r.len + 1 })
+unfolding try_push_state
+push_has_room_succeeds r hl = grind
+
+pub pop_empty_rejected : (r : RingState) → r.len ≡ 0 → try_pop_state r ≡ none
+unfolding try_pop_state
+pop_empty_rejected r h = grind
+
+pub pop_nonempty_succeeds_in_bounds :
+    (r : RingState) → 0 < r.cap → r.head < r.cap → 0 < r.len → r.len ≤ r.cap
+    → ((next : RingState) × (try_pop_state r ≡ some next) × (next.head < next.cap) × (next.len + 1 ≡ r.len))
+unfolding try_pop_state
+pop_nonempty_succeeds_in_bounds r hc hh hpos hle =
+    (record r { head = (r.head + 1) % r.cap; len = r.len - 1 }, grind, grind, omega)
+
+pub live_slots_never_alias :
+    (r : RingState) (i j : ℕ)
+    → 0 < r.cap → r.head < r.cap → i < j → j < r.cap
+    → slot_at r i ≢ slot_at r j
+unfolding slot_at
+live_slots_never_alias r i j hc hh hij hj eq = absurd grind
+
+abbrev check_ring : Option RingState → ℕ → ℕ → Bool
+check_ring (some r) h l = eqb r.head h && eqb r.len l
+check_ring none _ _ = false
+
+unfoldable pub liveness_check : Bool
+unfolding try_push_state try_pop_state write_slot
+liveness_check =
+    let r0 : RingState = record { head = 3; len = 2; cap = 4 } in
+    eqb (write_slot r0) 1
+    && check_ring (try_push_state r0) 3 3
+    && check_ring (try_pop_state r0) 0 1

@@ -1,0 +1,11 @@
+-- Cryptographic constant-time byte-slice equality accumulator:
+--   1. Soundness & Completeness: `ct_eq xs ys == true` IF AND ONLY IF `xs == ys`.
+--   2. Timing / Work Invariance: For any equal-length slices `ys` and `zs`, `ct_steps xs ys == ct_steps xs zs`
+--      (never short-circuits on an early byte mismatch).
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub SoundEq : (List ℕ → List ℕ → Bool) → Type 0
+SoundEq eq_fn = (xs ys : List ℕ) → eq_fn xs ys ≡ true → xs ≡ ys

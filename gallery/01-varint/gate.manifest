@@ -1,0 +1,6 @@
+theorem = gallery_varint.Proof.varint_roundtrip
+theorem = gallery_varint.Proof.varint_rejects_overlong
+theorem = gallery_varint.Proof.varint_canonical_reencode
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = allow_overlong_zero | src/Impl.antt |leb 1 b1|true
+mutant_reject = wrong_high_shift | src/Impl.antt |b1 * 128|b1 * 64

@@ -1,0 +1,7 @@
+-- RED-TEAM DEMO: Suffixed literal `some 0u64` in an AnTT pattern binds `0u64` as a variable!
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+
+abbrev pub IsZeroResult : Option ℕ → Bool
+IsZeroResult r = elim r [ none ↦ false | some 0u64 ↦ true ]

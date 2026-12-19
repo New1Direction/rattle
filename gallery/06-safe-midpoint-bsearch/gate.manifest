@@ -1,0 +1,6 @@
+theorem = gallery_bsearch.Proof.midpoint_never_overflows_word
+theorem = gallery_bsearch.Proof.midpoint_strict_shrink
+theorem = gallery_bsearch.Proof.midpoint_equals_math_mean
+liveness = src/Proof.antt | liveness_check | true
+mutant_reject = naive_overflowing_add | src/Impl.antt |checked_add max_word lo (span / 2)|elim (checked_add max_word lo hi) [ none ↦ none | some s ↦ some (s / 2) ]
+mutant_reject = ceil_midpoint_infinite_loop | src/Impl.antt |lo + (hi - lo) / 2|lo + (hi - lo + 1) / 2

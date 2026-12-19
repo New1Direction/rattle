@@ -1,0 +1,13 @@
+-- Canonical 1-to-2 byte LEB128 Varint specification (0 <= n < 16384).
+-- Not only must decode(encode(n)) == some n, but overlong encodings like [0x80, 0x00]
+-- MUST be rejected (`none`) so every value has a unique canonical wire encoding.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub VarintRoundtrip : (ℕ → List ℕ) → (List ℕ → Option ℕ) → Type 0
+VarintRoundtrip enc dec = (n : ℕ) → n < 16384 → dec (enc n) ≡ some n
+
+abbrev pub RejectsOverlongZero : (List ℕ → Option ℕ) → Type 0
+RejectsOverlongZero dec = (b0 : ℕ) → 128 ≤ b0 → b0 < 256 → dec [ b0, 0 ] ≡ none
