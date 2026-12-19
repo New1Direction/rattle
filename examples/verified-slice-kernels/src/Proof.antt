@@ -1,0 +1,88 @@
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bits use bit_laws
+from native.Bool use eqb, leb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from verified_slice_kernels.Impl use
+  decode_quant_word, fold_range, prefix_xor_checksum, slice_get_checked, slice_q8_dot_clamped
+from verified_slice_kernels.Spec use
+  ClampCap, PrefixXorValid, QuantMode, decode_quant_spec, q4_hi, q4_lo, q8_flag
+
+-- Inductive loop invariant lemma: any `fold_range` whose initial value and step output are `≤ cap` stays `≤ cap`
+fold_clamped_le : (k cap init : ℕ) (step : ℕ → ℕ → ℕ)
+  → init ≤ cap
+  → ((acc i : ℕ) → step acc i ≤ cap)
+  → fold_range k init step ≤ cap
+unfolding fold_range
+fold_clamped_le zero cap init step h0 hs = h0
+fold_clamped_le (suc k) cap init step h0 hs = hs (fold_range k init step) k
+
+pub decode_quant_word_spec : (m : QuantMode) (w : ℕ)
+  → (decode_quant_word m w ≡ decode_quant_spec m w) × (decode_quant_word m w ≤ 511)
+unfolding decode_quant_word decode_quant_spec
+decode_quant_word_spec q4_lo w = (grind bit_laws, grind bit_laws)
+decode_quant_word_spec q4_hi w = (grind bit_laws, grind bit_laws)
+decode_quant_word_spec q8_flag w = (grind bit_laws, grind bit_laws)
+
+prefix_xor_lt16 : (n : ℕ) → prefix_xor_checksum n < 16
+unfolding prefix_xor_checksum
+prefix_xor_lt16 zero = omega
+prefix_xor_lt16 (suc k) = grind (bit_laws, prefix_xor_lt16 k)
+
+pub prefix_xor_checksum_spec : (n : ℕ)
+  → PrefixXorValid (prefix_xor_checksum n)
+    × (prefix_xor_checksum 2 ≡ 1)
+    × (prefix_xor_checksum 4 ≡ 0)
+unfolding prefix_xor_checksum
+prefix_xor_checksum_spec n = (prefix_xor_lt16 n, refl, refl)
+
+dot_step_le : (w x : List ℕ) (cap_safe acc i : ℕ)
+  → (let cur = cond (leb acc cap_safe) acc cap_safe in
+     let wi = bit_and (get_or w i 0) 255 in
+     let xi = bit_and (get_or x i 0) 255 in
+     let next = cur + wi * xi in
+     cond (leb next cap_safe) next cap_safe) ≤ cap_safe
+dot_step_le w x cap_safe acc i = grind
+
+pub slice_q8_dot_clamped_spec : (w x : List ℕ) (n cap : ℕ)
+  → (slice_q8_dot_clamped w x n cap ≤ ClampCap cap)
+    × (slice_q8_dot_clamped [ 3, 4 ] [ 5, 6 ] 2 100 ≡ 39)
+    × (slice_q8_dot_clamped [ 3 ] [ 5, 6 ] 2 100 ≡ 0)
+unfolding slice_q8_dot_clamped fold_range
+slice_q8_dot_clamped_spec w x n cap =
+  let cap_safe = cond (leb cap 1000000000) cap 1000000000 in
+  let hfold : fold_range n 0 (λ acc i.
+        let cur = cond (leb acc cap_safe) acc cap_safe in
+        let wi = bit_and (get_or w i 0) 255 in
+        let xi = bit_and (get_or x i 0) 255 in
+        let next = cur + wi * xi in
+        cond (leb next cap_safe) next cap_safe) ≤ cap_safe =
+      fold_clamped_le n cap_safe 0
+        (λ acc i.
+          let cur = cond (leb acc cap_safe) acc cap_safe in
+          let wi = bit_and (get_or w i 0) 255 in
+          let xi = bit_and (get_or x i 0) 255 in
+          let next = cur + wi * xi in
+          cond (leb next cap_safe) next cap_safe)
+        omega
+        (dot_step_le w x cap_safe)
+  in
+  (grind only hfold, refl, refl)
+
+pub slice_get_checked_spec : (xs : List ℕ) (idx : ℕ)
+  → (slice_get_checked xs idx ≡ get_elem? xs idx)
+    × (slice_get_checked [ 10, 20 ] 1 ≡ some 20)
+    × (slice_get_checked [ 10, 20 ] 5 ≡ none)
+unfolding slice_get_checked
+slice_get_checked_spec xs idx = (refl, refl, refl)
+
+unfoldable pub liveness_check : Bool
+unfolding decode_quant_word prefix_xor_checksum slice_q8_dot_clamped slice_get_checked fold_range
+liveness_check =
+  eqb (decode_quant_word q4_hi 0xAB) 40
+  && eqb (decode_quant_word q8_flag 0x12A) 298
+  && eqb (prefix_xor_checksum 5) 4
+  && eqb (slice_q8_dot_clamped [ 3, 4 ] [ 5, 6 ] 2 100) 39

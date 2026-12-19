@@ -1,22 +1,24 @@
 # Rattle (Hardened macOS / Apple Silicon Fork + `rattle-gate`)
 
 > [!TIP]
-> **What's new in this fork (`New1Direction/rattle` `v0.3.0`):**
+> **What's new in this fork (`New1Direction/rattle` `v0.4.0`):**
 > - **One-command native setup (`./install.sh` + [`docker/`](docker/README.md)):** Full Apple Silicon / macOS & Linux support for **AnTT** (`antt` + `antt-core --kernel proved`, Mach-O `LC_UUID` 30–50× declaration cache, and lock-free `--process-memory` OOM guard) plus containerized `linux/amd64` `.rt` support.
-> - **[`rattle-gate`](tools/rattle-gate/src/main.rs) (`v0.3.0`: `check`, `lock` / `--locked`, `oracle`, `extract --prove-word-bounds`, `repair-step`, `mcp`):** Clean-room dual-kernel verifier (`judge` + Aeneas/Lean `proved`), 6-gate specification adversary, cryptographic core-term & theorem-signature pin (`rattle-gate lock` / `check --locked` — **100% (`50/50`) catch rate** on the [LLM Spec-Hacking Benchmark](bench/spec-hacking/README.md)), verified branchless code & `fold_range` bounded-loop extraction (`rattle-gate extract --target rust|c|metal --prove-word-bounds --verify-fuzz N` with dual-kernel zero-overflow proofs & live Apple M4 Metal GPU differential fuzzing), zero-dependency JSON-RPC 2.0 MCP server (`rattle-gate mcp`, **100% (`5/5`) blank-slate convergence** in [`bench/blank-slate/`](bench/blank-slate/README.md) & **100% (`6/6`) repair convergence** in [`bench/locked-repair/`](bench/locked-repair/README.md)), hardware differential oracle (`rattle-gate oracle`), and reusable GitHub Action (`uses: New1Direction/rattle@v0.3.0` via [`action.yml`](action.yml)).
-> - **[Proven Gallery (`gallery/`)](gallery/README.md), [Bounded-Loop Extraction (`examples/bounded-loop-fold/`)](examples/bounded-loop-fold/README.md) & [Apple M4 Metal DeepSeek-V2 Showcase (`examples/m4-metal-dsv2-decode/`)](examples/m4-metal-dsv2-decode/README.md):** 10 spec-locked verified systems primitives, total `fold_range` imperative loop extraction across Rust/C11/Metal, and a 12-theorem zero-axiom DeepSeek-V2-Lite Q4/MLA/MoE Metal decode suite with **86/86 proved 64-bit word-bound obligations** whose extracted freestanding `.metal` header runs live on Apple M4 (`15.7B` Q4 perplexity `15.284960` batched vs `15.284959` step-1 decode).
-> - **[Technical Report (`docs/SPEC_HACKING_AND_EXTRACTION.md`)](docs/SPEC_HACKING_AND_EXTRACTION.md), [Upstream Advisories (`docs/UPSTREAM_ADVISORIES.md`)](docs/UPSTREAM_ADVISORIES.md) & [Holes Log (`HOLES.md`)](HOLES.md):** Deep-dive architecture report, 5 self-contained upstream AnTT/Rattle advisories, and 11 runnable PoCs (`./holes/run_pocs.sh`) covering `HOLE-001`..`HOLE-014`.
+> - **[`rattle-gate`](tools/rattle-gate/src/main.rs) (`v0.4.0`: `check`, `lock` / `--locked`, `oracle`, `extract --prove-word-bounds`, `repair-step`, `mcp`):** Clean-room dual-kernel verifier (`judge` + Aeneas/Lean `proved`), 6-gate specification adversary (`100%` `50/50` catch rate on [`bench/spec-hacking/`](bench/spec-hacking/README.md)), elaborated `.core.antt` (`antt print`) extraction lowering algebraic `data` enums, direct primitive `ℕ` recursion & `fold_range` loops, hardware bitwise/shifts (`&`, `|`, `^`, `<<`, `>>` with `SHIFT_WIDTH_UNPROVED` & `native.Bits.bit_laws` proofs), and zero-copy `List ℕ` slice buffers (`&[Word]`, `const rg_word_t*`, and standalone `kernel void` Apple Metal compute shaders with `SLICE_OOB_UNPROVED` zero-OOB proofs & live Apple M4 GPU `MTLBuffer` fuzzing), zero-dependency JSON-RPC 2.0 MCP server (`rattle-gate mcp`, **`12/12` (`100%`) verified extraction vs `8/12` (`66.7%`) raw `antt check`** across 24 live unassisted LLM blank-slate trajectories in [`bench/live-llm-mcp/`](bench/live-llm-mcp/README.md)), and reusable GitHub Action (`uses: New1Direction/rattle@v0.4.0` via [`action.yml`](action.yml)).
+> - **[Proven Gallery (`gallery/`)](gallery/README.md), [Zero-OOB Slice & Bitwise Kernels (`examples/verified-slice-kernels/`)](examples/verified-slice-kernels/README.md), [Bounded-Loop Extraction (`examples/bounded-loop-fold/`)](examples/bounded-loop-fold/README.md) & [Apple M4 Metal DeepSeek-V2 Showcase (`examples/m4-metal-dsv2-decode/`)](examples/m4-metal-dsv2-decode/README.md):** 10 spec-locked verified systems primitives, zero-OOB `List ℕ` slice & bitwise/shift Metal compute kernels, imperative loop extraction, and a 12-theorem zero-axiom DeepSeek-V2-Lite Q4/MLA/MoE Metal decode suite with **86/86 proved 64-bit word-bound obligations** (`15.7B` Q4 perplexity `15.284960` batched vs `15.284959` step-1 decode on Apple M4).
+> - **[Technical Report (`docs/SPEC_HACKING_AND_EXTRACTION.md`)](docs/SPEC_HACKING_AND_EXTRACTION.md), [Upstream Advisories (`docs/UPSTREAM_ADVISORIES.md`)](docs/UPSTREAM_ADVISORIES.md) & [Holes Log (`HOLES.md`)](HOLES.md):** Deep-dive architecture report, 24-trajectory live LLM evaluation, 5 self-contained upstream AnTT/Rattle advisories, and 11 runnable PoCs (`./holes/run_pocs.sh`) covering `HOLE-001`..`HOLE-014`.
 >
 > ```sh
 > ./install.sh
 > rattle-gate check --locked gallery/01-varint
 > rattle-gate extract --target metal --word-bits 64 --prove-word-bounds --max-input 65535 --verify-fuzz 80 examples/m4-metal-dsv2-decode
+> ./examples/verified-slice-kernels/verify.sh
 > ./examples/bounded-loop-fold/verify.sh
 > ./gallery/verify_all.sh
 > ./holes/run_pocs.sh
 > ./bench/spec-hacking/run_eval.sh
 > ./bench/locked-repair/run_eval.sh
 > ./bench/blank-slate/run_eval.sh
+> ./bench/live-llm-mcp/verify_harness.sh
 > ```
 
 Upstream notice: Research preview. Not maintained and not accepting contributions.

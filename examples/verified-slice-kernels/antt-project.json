@@ -1,0 +1,8 @@
+{
+  "name": "verified_slice_kernels",
+  "mounts": {
+    "std": "../../antt/lib",
+    "native": "../../antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

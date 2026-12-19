@@ -1,0 +1,20 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bool use leb
+from std.Bool use cond
+
+pub data QuantMode : Type 0 where
+  q4_lo : QuantMode
+  q4_hi : QuantMode
+  q8_flag : QuantMode
+
+-- Pure arithmetic oracle specification (free of bitwise or shift primitives)
+unfoldable pub decode_quant_spec : QuantMode → ℕ → ℕ
+decode_quant_spec q4_lo w = (w % 16) * 4
+decode_quant_spec q4_hi w = ((w / 16) % 16) * 4
+decode_quant_spec q8_flag w = (w % 256) + 256
+
+abbrev pub ClampCap : ℕ → ℕ
+ClampCap cap = cond (leb cap 1000000000) cap 1000000000
+
+abbrev pub PrefixXorValid : ℕ → Type 0
+PrefixXorValid y = y < 16

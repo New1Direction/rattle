@@ -1,0 +1,10 @@
+spec_file = src/Spec.antt
+impl_file = src/Impl.antt
+proof_file = src/Proof.antt
+
+theorem = verified_slice_kernels.Proof.decode_quant_word_spec
+theorem = verified_slice_kernels.Proof.prefix_xor_checksum_spec
+theorem = verified_slice_kernels.Proof.slice_q8_dot_clamped_spec
+theorem = verified_slice_kernels.Proof.slice_get_checked_spec
+
+liveness = src/Proof.antt | liveness_check | true

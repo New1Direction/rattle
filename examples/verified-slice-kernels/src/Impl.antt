@@ -1,0 +1,40 @@
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use leb
+from native.List use get_elem?, get_or, length
+from std.Bool use cond, ◌&&◌
+from std.List use List
+from std.Option use Option
+from verified_slice_kernels.Spec use QuantMode, q4_hi, q4_lo, q8_flag
+
+-- Structural bounded loop combinator `[0, n)`
+unfoldable pub fold_range {ℓ} : {A : Type ℓ} → ℕ → A → (A → ℕ → A) → A
+fold_range zero init step = init
+fold_range (suc k) init step = step (fold_range k init step) k
+
+-- Multi-clause algebraic `data` enum + bitwise (`&`, `|`) + shift (`<<`, `>>`) extraction
+unfoldable pub decode_quant_word : QuantMode → ℕ → ℕ
+decode_quant_word q4_lo w = bit_and w 15 * (2 ^ 2)
+decode_quant_word q4_hi w = bit_and (w / (2 ^ 4)) 15 * (2 ^ 2)
+decode_quant_word q8_flag w = bit_or (bit_and w 255) 256
+
+-- Direct multi-clause primitive `ℕ` recursion (lowers directly from `.core.antt` `elim` to a loop!)
+unfoldable pub prefix_xor_checksum : ℕ → ℕ
+prefix_xor_checksum zero = 0
+prefix_xor_checksum (suc k) = bit_xor (prefix_xor_checksum k) (bit_and k 15)
+
+-- Zero-OOB `List ℕ` slice dot-product kernel (emits `kernel void slice_q8_dot_clamped_kernel` in Metal)
+unfoldable pub slice_q8_dot_clamped : List ℕ → List ℕ → ℕ → ℕ → ℕ
+slice_q8_dot_clamped w x n cap =
+  let cap_safe = cond (leb cap 1000000000) cap 1000000000 in
+  cond ((leb n (length w)) && (leb n (length x)))
+    (fold_range n 0 (λ acc i.
+      let cur = cond (leb acc cap_safe) acc cap_safe in
+      let wi = bit_and (get_or w i 0) 255 in
+      let xi = bit_and (get_or x i 0) 255 in
+      let next = cur + wi * xi in
+      cond (leb next cap_safe) next cap_safe))
+    0
+
+-- Checked `List ℕ` slice lookup (`Option ℕ`)
+unfoldable pub slice_get_checked : List ℕ → ℕ → Option ℕ
+slice_get_checked xs idx = get_elem? xs idx

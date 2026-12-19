@@ -44,8 +44,14 @@ jobs:
       - name: Verify bounded-loop fold_range extraction & 32-bit proved word-bounds
         run: ./examples/bounded-loop-fold/verify.sh
 
+      - name: Verify elaborated core-term, bitwise/shift & zero-OOB slice/Metal extraction
+        run: ./examples/verified-slice-kernels/verify.sh
+
       - name: Run closed-loop locked-repair & native Rust/C extraction fuzz benchmark
         run: ./bench/locked-repair/run_eval.sh
 
       - name: Run Blank-Slate JSON-RPC 2.0 MCP synthesis & proved-word-bounds benchmark
         run: ./bench/blank-slate/run_eval.sh
+
+      - name: Verify 24-trajectory Live Unassisted LLM MCP evaluation results
+        run: ./bench/live-llm-mcp/verify_harness.sh
