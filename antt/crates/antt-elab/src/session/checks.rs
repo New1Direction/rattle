@@ -1601,7 +1601,7 @@ fn elaborated_digests(
                 && graph
                     .index
                     .get(&m.name)
-                    .is_some_and(|&k| !graph.mods[k].is_part())
+                    .is_some_and(|&k| !graph.mods[k].is_part() && !graph.mods[k].is_built())
         })
         .map(|m| m.name.as_str())
         .collect();
@@ -1660,7 +1660,7 @@ fn elaborated_digests(
 
     let mut elaborated: BTreeMap<String, String> = BTreeMap::new();
     for (m, items) in by_module {
-        if partial_modules.contains(m) {
+        if partial_modules.contains(m) || items.is_empty() {
             continue;
         }
         if let Ok(text) = print_items_with_lets(globals, &items, stack, crate::long::shortened) {

@@ -1,0 +1,55 @@
+name: Publish Prebuilt Rattle Container (GHCR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag containing prebuilt Linux x86_64 binaries"
+        required: false
+        default: "v0.1.0"
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  push-ghcr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.release_tag || github.event.release.tag_name || 'v0.1.0' }}"
+          OWNER_LC="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${OWNER_LC}/rattle" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push prebuilt linux/amd64 image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --build-arg RELEASE_TAG="${{ steps.meta.outputs.tag }}" \
+            --build-arg REPO="${{ github.repository }}" \
+            -f docker/Dockerfile.prebuilt \
+            -t "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}" \
+            -t "${{ steps.meta.outputs.image }}:latest" \
+            .
+          docker push "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
+          docker push "${{ steps.meta.outputs.image }}:latest"
+
+      - name: Smoke-test pushed image
+        run: |
+          docker run --rm "${{ steps.meta.outputs.image }}:latest" rattle-gate doctor
+          docker run --rm "${{ steps.meta.outputs.image }}:latest" rattle-gate check /opt/rattle/gallery/01-varint

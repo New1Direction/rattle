@@ -1,36 +1,40 @@
 # Docker & One-Command Setup
 
-## 1. Native One-Command Setup (macOS Apple Silicon / Intel & Linux)
-
-```sh
-./install.sh
-```
-
-Or from any machine with Rust (`cargo`) and `git`:
+## 1. One-Command Prebuilt Setup (~3 Seconds on macOS Apple Silicon & x86-64 Linux)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/New1Direction/rattle/main/install.sh | bash
 ```
 
-What `./install.sh` sets up natively (no container needed for AnTT or `rattle-gate`):
-- **`antt`** — native cubical proof assistant with Mach-O `LC_UUID` / ELF `NT_GNU_BUILD_ID` declaration cache (`30–50×` warm speedup) and lock-free `--process-memory` OOM guard on both macOS and Linux.
-- **`antt-core`** — standalone dual-kernel rechecker (`--kernel judge`, `--kernel proved`, `--kernel both`).
-- **`rattle-gate`** — 5-gate clean-room verifier and specification adversary (`rattle-gate doctor`, `rattle-gate check`).
-- **`rattle-docker`** — `linux/amd64` container wrapper for running `.rt` compilation on macOS (via OrbStack, Colima, or Docker Desktop Rosetta 2) or Linux.
-- **Agent Skills** — `~/.agents/skills/{antt,rattle}` for Claude Code, Codex, and Antigravity.
+Or from a local checkout:
+
+```sh
+./install.sh
+```
+
+By default `./install.sh` downloads and SHA-256-verifies prebuilt [`v0.1.0`](https://github.com/New1Direction/rattle/releases/tag/v0.1.0) binaries (pass `--from-source` to compile locally with Cargo):
+- **macOS (`arm64`):** Native `antt`, `antt-core` (`--kernel proved`), `rattle-gate`, `rattle-docker`, and Agent Skills (`~/.agents/skills/{antt,rattle}`).
+- **Linux (`x86_64`):** Static `x86_64-unknown-linux-musl` binaries for **Stage-5 `-O3` `rattle`**, `antt`, `antt-core`, `rattle-gate`, and prebuilt Rattle standard library interfaces (`~/.local/lib/rattle/{core,os,access,heap,global,alloc,std}.rti`).
 
 ---
 
-## 2. Containers (`docker/`)
+## 2. Prebuilt Container (`ghcr.io/new1direction/rattle:latest`)
+
+Runs in `< 4 GiB` RAM on Linux and on Apple Silicon Macs (via OrbStack, Colima, or Docker Desktop Rosetta 2):
+
+```sh
+docker run --rm --platform linux/amd64 ghcr.io/new1direction/rattle:latest rattle-gate doctor
+docker run --rm --platform linux/amd64 ghcr.io/new1direction/rattle:latest rattle-gate check /opt/rattle/gallery/01-varint
+```
+
+Or use the installed wrapper in any local directory:
+
+```sh
+rattle-docker rattle --help
+```
 
 | File | Purpose | RAM / Time |
 |---|---|---|
-| [`Dockerfile.runtime`](Dockerfile.runtime) | Fast `linux/amd64` container with `antt`, `antt-core`, `rattle-gate`, `gallery/`, and `HOLES.md`. Builds in minutes on any machine (including Macs with Rosetta 2). | `< 4 GiB` RAM |
-| [`Dockerfile.bootstrap`](Dockerfile.bootstrap) | Full 5-stage self-hosted `rattle` `.rt` compiler bootstrap (`./bootstrap.sh` + prewarmed `library/*.rti`). Run **once** on an `x86-64` Linux machine with AVX2 and `≥ 32 GiB` RAM, then publish to GHCR. | `32 GiB` RAM, `4–6 hrs` (12 cores) |
-
-### Quick `linux/amd64` Container Smoke Build & Run (Works on macOS + Linux)
-
-```sh
-docker build --platform linux/amd64 -f docker/Dockerfile.runtime -t rattle-gate:local .
-docker run --rm --platform linux/amd64 rattle-gate:local check /opt/rattle/gallery/01-varint
-```
+| [`Dockerfile.prebuilt`](Dockerfile.prebuilt) | Production `ghcr.io/new1direction/rattle:latest` image packaging the prebuilt Stage-5 `rattle` compiler, `antt`, `antt-core`, `rattle-gate`, stdlib `.rti`s, `gallery/`, and `HOLES.md`. | `< 4 GiB` RAM, `< 1 min` |
+| [`Dockerfile.runtime`](Dockerfile.runtime) | Builds `antt`, `antt-core`, and `rattle-gate` from Rust source inside `linux/amd64` without running the 5-stage `.rt` bootstrap. | `< 4 GiB` RAM, `~10 min` |
+| [`Dockerfile.bootstrap`](Dockerfile.bootstrap) | Full 5-stage self-hosted `rattle` `.rt` compiler bootstrap from source (`./bootstrap.sh` + `library/*.rti`). Requires `x86-64` AVX2 and `≥ 32 GiB` RAM. | `32+ GiB` RAM, `~2.5 hrs` (32 cores) |

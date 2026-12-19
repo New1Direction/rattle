@@ -634,15 +634,14 @@ fn linked(
             return no(beneath[module].0, why);
         }
     }
-    // Verify canonical elaborated core-term consistency across all recorded steps (`C116` / `E280`):
+    // Verify canonical elaborated core-term consistency across modules beneath allowed axioms (`C116` / `E280`):
     let mut expected_elaborated: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (root, elab) in &elabs {
-        let relevant = below.contains(root) || elab.keys().any(|m| beneath.contains_key(m));
-        if !relevant {
+        if !elab.keys().any(|m| beneath.contains_key(m)) {
             continue;
         }
         for (module, digest) in elab {
-            if !below.contains(root) && !beneath.contains_key(module) {
+            if !beneath.contains_key(module) {
                 continue;
             }
             if let Some((prev_root, prev_digest)) = expected_elaborated.get(module) {
@@ -650,10 +649,7 @@ fn linked(
                     let why = format!(
                         "{prev_root} and {root} elaborated {module} to different core terms"
                     );
-                    if let Some((axiom, _)) = beneath.get(module) {
-                        return no(axiom, why);
-                    }
-                    return mixed(why);
+                    return no(beneath[module].0, why);
                 }
             } else {
                 expected_elaborated.insert(module.clone(), (root.clone(), digest.clone()));

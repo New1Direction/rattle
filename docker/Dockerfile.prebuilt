@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+# Copyright 2026 New1Direction
+# SPDX-License-Identifier: Apache-2.0
+#
+# Prebuilt `linux/amd64` runtime image containing:
+#   - Stage-5 self-hosted `-O3` static `rattle` compiler (`x86_64-unknown-linux-musl`)
+#   - Static `antt`, `antt-core` (`judge` + `proved` kernels), and `rattle-gate`
+#   - Prebuilt Rattle standard library interfaces (`core.rti`, `os.rti`, `access.rti`, `heap.rti`, `global.rti`, `alloc.rti`, `std.rti`)
+#   - AnTT standard library (`antt/lib`), 10-item `gallery/`, and `HOLES.md`
+#
+# Runs in <4 GiB RAM on Linux and on Apple Silicon Macs (via OrbStack / Colima / Docker Desktop Rosetta 2).
+
+FROM --platform=linux/amd64 ubuntu:24.04
+
+ARG RELEASE_TAG=v0.1.0
+ARG REPO=New1Direction/rattle
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    coreutils \
+    curl \
+    gcc \
+    git \
+    libc6-dev \
+    musl-tools \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64 \
+    -o /usr/local/bin/bazel && chmod +x /usr/local/bin/bazel
+
+RUN curl -fsSL "https://github.com/${REPO}/releases/download/${RELEASE_TAG}/rattle-${RELEASE_TAG}-x86_64-unknown-linux.tar.gz" \
+      -o /tmp/rattle-linux.tar.gz \
+    && tar -xzf /tmp/rattle-linux.tar.gz -C /tmp \
+    && (cd "/tmp/rattle-${RELEASE_TAG}-x86_64-unknown-linux" && sha256sum --check SHA256SUMS.txt) \
+    && install -m 755 "/tmp/rattle-${RELEASE_TAG}-x86_64-unknown-linux/bin/"* /usr/local/bin/ \
+    && mkdir -p /opt/rattle/lib/rattle \
+    && cp "/tmp/rattle-${RELEASE_TAG}-x86_64-unknown-linux/lib/rattle/"*.rti /opt/rattle/lib/rattle/ \
+    && rm -rf /tmp/rattle-linux.tar.gz "/tmp/rattle-${RELEASE_TAG}-x86_64-unknown-linux"
+
+COPY antt/lib /opt/rattle/antt/lib
+COPY gallery /opt/rattle/gallery
+COPY holes /opt/rattle/holes
+COPY HOLES.md /opt/rattle/HOLES.md
+
+ENV ANTT_ROOT=/opt/rattle/antt \
+    RATTLE_STDLIB_DIR=/opt/rattle/lib/rattle
+
+RUN rattle-gate doctor && rattle --help >/dev/null 2>&1 || true
+
+WORKDIR /work
+CMD ["rattle-gate", "doctor"]
