@@ -1808,6 +1808,85 @@ fn a_report_says_where_each_module_came_from() {
 /// elaborator was compiled from, joined with this executable's build id. It is the very
 /// stamp that every file this binary writes into the cache carries, a module's artifact and its
 /// record pack alike, which is what another build's reader refuses them by.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_report_names_its_macho_uuid_build_and_the_cache_files_carry_that_stamp() {
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).expect("mkdir");
+        for e in std::fs::read_dir(from).expect("read_dir").flatten() {
+            let (p, q) = (e.path(), to.join(e.file_name()));
+            if p.is_dir() {
+                copy_dir(&p, &q);
+            } else {
+                std::fs::copy(&p, &q).expect("copy");
+            }
+        }
+    }
+    fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("read_dir").flatten() {
+            if e.path().is_dir() {
+                files_under(&e.path(), out);
+            } else {
+                out.push(e.path());
+            }
+        }
+    }
+    let base = std::env::temp_dir().join(format!("antt-report-macho-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (dir, cache) = (base.join("incr"), base.join("cache"));
+    copy_dir(
+        &workspace_root().join("fixtures/surface/libraries/incr"),
+        &dir,
+    );
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+    let out = Command::new(common::antt_program())
+        .args(["report", "src/Top.antt"])
+        .current_dir(&dir)
+        .env("ANTT_CACHE_DIR", &cache)
+        .output()
+        .expect("antt runs");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("report is JSON");
+    let build = doc["antt"]["kernel_build"]
+        .as_str()
+        .expect("antt.kernel_build");
+    let (sources, exe) = build.rsplit_once(".bid-").expect(build);
+    let hash = sources.strip_prefix("src-").expect(build);
+    assert!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{build}"
+    );
+    assert!(
+        exe.len() == 32 && exe.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected 32-hex Mach-O LC_UUID in {build}"
+    );
+    let mut cached = Vec::new();
+    files_under(&cache, &mut cached);
+    let oantts: Vec<_> = cached
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "oantt"))
+        .collect();
+    assert!(
+        !oantts.is_empty(),
+        "expected cached .oantt artifacts on macOS"
+    );
+    for file in oantts {
+        let text =
+            String::from_utf8_lossy(&std::fs::read(&file).expect("read .oantt")).into_owned();
+        assert!(
+            text.contains(build),
+            "expected {} to carry stamp {build}",
+            file.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_report_names_its_build_and_the_cache_files_carry_that_stamp() {

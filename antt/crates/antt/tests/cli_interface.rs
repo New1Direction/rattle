@@ -362,6 +362,100 @@ fn an_axiom_rests_on_one_state_of_the_texts() {
     links(2, "r and this check did not read the same text");
 }
 
+/// C116 / E280: Even when two step records list the exact same `texts` source hashes, if a module
+/// beneath an allowed axiom or the axiom itself elaborated to different core terms across steps
+/// (or between a step record and `this check`), `--recheck-links` must refuse to link them.
+#[test]
+fn an_axiom_whose_elaborated_meaning_shifts_across_steps_is_refused() {
+    let room = Room::new("axiom-core-shift");
+    room.library("q", "q", &[], "abbrev pub U : Type 0\nU = ⊥\n");
+    let r = "pub T : Type 0\nT = q.U\n\npub out : T → ⊥\nunfolding T\nout x = x\n";
+    room.library("r", "r", &[], r);
+    room.write(
+        "r/antt-project.json",
+        r#"{"name": "r", "mounts": {"q": "../q"}}"#,
+    );
+    room.library("m", "m", &["r"], "axiom pub ax : r.T\n");
+    room.library("top", "top", &["m", "r"], "boom : ⊥\nboom = r.out m.ax\n");
+
+    for it in ["r", "m", "q"] {
+        let file = format!("{it}.iantt");
+        room.is(&["interface", "--allow-axioms", "m.ax", it, &file], 0, "");
+        let record = std::fs::read(room.0.join(file + ".record")).expect("written");
+        room.write(&format!("records/{it}"), record);
+    }
+
+    // Verify clean build links first:
+    room.is(
+        &[
+            "check",
+            "top",
+            "--allow-axioms",
+            "m.ax",
+            "--recheck-links",
+            "records",
+        ],
+        0,
+        "of one build",
+    );
+
+    // Simulate a C116 elaboration divergence on identical `texts` hashes: `q`'s record has the
+    // exact same `texts` map as `r`'s record, while `q`'s `elaborated["q"]` core digest came out
+    // differently (as when a tactic / step limit / unfolding order chose `Unit {0}` instead of `⊥`).
+    let q_rec_bytes = std::fs::read(room.0.join("records/q")).expect("q record");
+    let mut q_doc: serde_json::Value = serde_json::from_slice(&q_rec_bytes).expect("json");
+    assert!(
+        q_doc["elaborated"]["q"].is_string(),
+        "record must carry canonical elaborated core digest for q: {q_doc}"
+    );
+    let orig_q_digest = q_doc["elaborated"]["q"].clone();
+    q_doc["elaborated"]["q"] =
+        serde_json::json!("0000000000000000000000000000000000000000000000000000000000000000");
+    room.write("records/q", serde_json::to_vec(&q_doc).expect("bytes"));
+    room.is(
+        &[
+            "check",
+            "top",
+            "--allow-axioms",
+            "m.ax",
+            "--recheck-links",
+            "records",
+        ],
+        2,
+        "elaborated q to different core terms",
+    );
+
+    // Restore `q`'s record and verify axiom-level core-statement divergence against `this check`
+    // (when `top` also mounts `m` from source and `m.ax`'s recorded core statement differs):
+    q_doc["elaborated"]["q"] = orig_q_digest;
+    room.write("records/q", serde_json::to_vec(&q_doc).expect("bytes"));
+    let m_rec_bytes = std::fs::read(room.0.join("records/m")).expect("m record");
+    let mut m_doc: serde_json::Value = serde_json::from_slice(&m_rec_bytes).expect("json");
+    assert!(
+        m_doc["axioms"]["m.ax"].is_string(),
+        "record must carry canonical core-closure digest for axiom m.ax: {m_doc}"
+    );
+    m_doc["axioms"]["m.ax"] =
+        serde_json::json!("1111111111111111111111111111111111111111111111111111111111111111");
+    room.write("records/m", serde_json::to_vec(&m_doc).expect("bytes"));
+    room.write(
+        "top/antt-project.json",
+        r#"{"name": "top", "mounts": {"m": "../m", "r": "../r.iantt", "q": "../q"}}"#,
+    );
+    room.is(
+        &[
+            "check",
+            "top",
+            "--allow-axioms",
+            "m.ax",
+            "--recheck-links",
+            "records",
+        ],
+        2,
+        "elaborated it to different core statements",
+    );
+}
+
 /// The folder `K` has given way to its interface, and the text of `V`, which it read, is then another that can't be read.
 #[test]
 fn no_record_stands_for_a_text_that_is_there_and_cannot_be_read() {

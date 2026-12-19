@@ -1636,7 +1636,7 @@ impl TaskCx<'_> {
                 let read = |r: &mut OfValues<'_, '_>, cx: &Context| {
                     self.fault_here(FaultAt::NormalForm, declaration);
                     #[cfg(test)]
-                    NORMAL_FORMS_BEGUN.update(|n| n + 1);
+                    NORMAL_FORMS_BEGUN.set(NORMAL_FORMS_BEGUN.get() + 1);
                     let v = r.eval(cx.env, spec.goal);
                     let all = Unfolding::Everything;
                     let normal = whole.then(|| r.quote_in(Q::new(spec.depth), v, all));

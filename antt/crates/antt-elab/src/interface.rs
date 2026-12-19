@@ -318,12 +318,22 @@ pub struct Met {
     pub files: Vec<(PathBuf, String)>,
     /// [`Taken::Linked`], [`Taken::LinkedBy`]
     pub linked: bool,
+    /// where the linked records came from, in words
+    pub(crate) among: String,
     /// of a session that wrote one and refused nothing: the modules under its root that it checked itself, and the named blocks in them at whose bodies a hash has ended
     pub(crate) checked: std::sync::OnceLock<BTreeSet<String>>,
     /// and the `mod` lines that it read in those modules, and those on which its parts rest
     pub(crate) lines: std::sync::OnceLock<Lines>,
     /// and the texts that it read, if `lists_texts`
     pub(crate) texts: std::sync::OnceLock<Texts>,
+    /// canonical core-term digests of non-part modules elaborated in this step (`C116`)
+    pub(crate) elaborated: std::sync::OnceLock<BTreeMap<String, String>>,
+    /// canonical standalone core-closure digests of axioms present in this step (`C116` / `E280`)
+    pub(crate) axioms: std::sync::OnceLock<BTreeMap<String, String>>,
+    /// expected module core digests collected from lower step records during [`linked`] (`module -> (step, digest)`)
+    pub(crate) expected_elaborated: BTreeMap<String, (String, String)>,
+    /// expected axiom core-closure digests collected from lower step records during [`linked`] (`axiom -> (step, digest)`)
+    pub(crate) expected_axioms: BTreeMap<String, (String, String)>,
     /// it is a session for a whole project of files and interface files ([`crate::session::check_project`])
     pub(crate) lists_texts: bool,
     /// The libraries that the axioms of a linked session over a host's steps can reach.
@@ -358,14 +368,37 @@ fn last_of(sum: &[u8]) -> String {
     last.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The identifier of a step's output (`C93`): for a 32-byte sum or an `.iantt` archive, its 32-byte
+/// digest in hex; for a host's longer `FileBelow::Sum`, a SHA-256 digest of the whole byte slice so
+/// two longer sums sharing their trailing 32 bytes never collide.
+fn sum_id(bytes: &[u8]) -> String {
+    if bytes.len() == 32 {
+        return last_of(bytes);
+    }
+    if let Ok((_, _, _, sum)) = places(std::io::Cursor::new(bytes), bytes.len(), true) {
+        return last_of(&sum);
+    }
+    format!("sha256:{}", antt_text::hash::Sha256::digest(bytes).to_hex())
+}
+
 /// What the step that wrote `file` read and checked. It moves when they do, so it is an input of the link alone. `file`: what [`written`] gave, or the [`FileBelow::Sum`] of a step whose output is
 /// no such file. `root` must be unique. The record of a step that refused something links with nothing.
 pub fn record(root: &str, file: &[u8], met: &Met) -> Vec<u8> {
     let read = BTreeSet::from_iter(met.files.iter().map(|it| &it.1));
-    let (wrote, checked, lines) = (last_of(file), met.checked.get(), met.lines.get());
+    let (wrote, checked, lines) = (sum_id(file), met.checked.get(), met.lines.get());
     let mut it = serde_json::json!({"root": root, "wrote": wrote, "read": read, "checked": checked, "lines": lines});
     if let Some(texts) = met.texts.get() {
         it["texts"] = serde_json::json!(texts);
+    }
+    if let Some(elaborated) = met.elaborated.get()
+        && !elaborated.is_empty()
+    {
+        it["elaborated"] = serde_json::json!(elaborated);
+    }
+    if let Some(axioms) = met.axioms.get()
+        && !axioms.is_empty()
+    {
+        it["axioms"] = serde_json::json!(axioms);
     }
     it.to_string().into_bytes()
 }
@@ -374,7 +407,7 @@ pub(crate) fn sums<'b>(
     below: impl Iterator<Item = &'b Below>,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let sum = |it: &Below| match it.bytes(FileBelow::Sum) {
-        Ok(sum) if sum.len() >= 32 => Ok((it.dir.clone(), last_of(&sum))),
+        Ok(sum) if sum.len() >= 32 => Ok((it.dir.clone(), sum_id(&sum))),
         _ => Err(format!(
             "{} states no sum of 32 bytes or more, by which a step's record could name it: run that step again, or have its archive give one",
             it.dir.display()
@@ -383,8 +416,11 @@ pub(crate) fn sums<'b>(
     below.map(sum).collect()
 }
 
-/// Whether the file `at` ends in that sum.
+/// Whether the file `at` still has that sum.
 pub(crate) fn still_has(at: &Path, sum: &str) -> bool {
+    if sum.starts_with("sha256:") {
+        return at.is_file() && std::fs::read(at).is_ok_and(|bytes| sum_id(&bytes) == sum);
+    }
     let last = |file: std::fs::File| {
         let (mut it, length) = ([0; 32], file.metadata()?.len());
         (file.read_exact_at(&mut it, length.saturating_sub(32))).map(|()| it)
@@ -398,6 +434,42 @@ impl Met {
         below.folders_have_stayed(false)
             && sums(below.steps().map(|it| it.0)).is_ok_and(|now| now == self.files)
     }
+
+    /// Verify that every module and axiom elaborated in `this check` matches the core terms
+    /// recorded by lower build steps (`C116` / `E280`).
+    pub(crate) fn verify_elaborated(
+        &self,
+        elaborated: &BTreeMap<String, String>,
+        axioms: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if !self.linked {
+            return Ok(());
+        }
+        let among = if self.among.is_empty() {
+            "that were given"
+        } else {
+            &self.among
+        };
+        for (axiom, now) in axioms {
+            if let Some((step, prev)) = self.expected_axioms.get(axiom)
+                && prev != now
+            {
+                return Err(format!(
+                    "the records {among} do not show one build: the axiom {axiom} is allowed by name, but {step} and this check elaborated it to different core statements"
+                ));
+            }
+        }
+        for (module, now) in elaborated {
+            if let Some((step, prev)) = self.expected_elaborated.get(module)
+                && prev != now
+            {
+                return Err(format!(
+                    "the records {among} do not show one build: {step} and this check elaborated {module} to different core terms"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The interfaces `below`, if they may be taken. `differs`: whether what is at hand has another line for a child that comes as a part, or of a step whose file is read (the flag); `None`: it does not say.
@@ -407,6 +479,8 @@ pub(crate) fn taken<'b>(
     differs: (Differs<'_>, Witness<'_>),
 ) -> Result<Met, String> {
     let files = sums(below)?;
+    let (mut among_words, mut expected_elaborated, mut expected_axioms) =
+        (String::new(), BTreeMap::new(), BTreeMap::new());
     match (how, files.first()) {
         (Taken::No, Some((file, _))) => {
             return Err(format!(
@@ -422,13 +496,15 @@ pub(crate) fn taken<'b>(
                 Ok((at.display().to_string(), bytes))
             };
             let all = std::fs::read_dir(folder).map_err(|e| bad(folder, e))?;
-            let among = format!("in {}", folder.display());
-            linked((&among, &mut all.map(read)), &files, differs)?
+            among_words = format!("in {}", folder.display());
+            (expected_elaborated, expected_axioms) =
+                linked((&among_words, &mut all.map(read)), &files, differs)?;
         }
         (Taken::LinkedBy(all), _) => {
             let named = |(n, it): (usize, &Vec<u8>)| Ok((format!("record {n}"), it.clone()));
             let all = &mut all.iter().enumerate().map(named);
-            linked(("that were given", all), &files, differs)?
+            among_words = "that were given".into();
+            (expected_elaborated, expected_axioms) = linked((&among_words, all), &files, differs)?;
         }
         _ => {}
     }
@@ -436,12 +512,19 @@ pub(crate) fn taken<'b>(
     Ok(Met {
         files,
         linked,
+        among: among_words,
+        expected_elaborated,
+        expected_axioms,
         ..Met::default()
     })
 }
 
 type Record = (String, Vec<u8>);
 type Differs<'d> = &'d mut dyn FnMut(&str, &(bool, Option<String>), bool) -> Option<bool>;
+type ExpectedDigests = (
+    BTreeMap<String, (String, String)>,
+    BTreeMap<String, (String, String)>,
+);
 
 /// THE LINK. One step wrote for each root, and one checked each module or named block; each interface that was read was written by one of them; no step lies below itself; and those on which the check rests have read one tree of modules. Then every body that a file
 /// leaves out under a hash of its type alone is one step's, and putting the bodies in, from the lowest step up, gives one state of which all that was proved holds.
@@ -451,7 +534,7 @@ fn linked(
     (among, records): (&str, &mut dyn Iterator<Item = Result<Record, String>>),
     read: &[(PathBuf, String)],
     (differs, witness): (Differs<'_>, Witness<'_>),
-) -> Result<(), String> {
+) -> Result<ExpectedDigests, String> {
     type Names = BTreeSet<String>;
     let mixed = |why: String| Err(format!("the records {among} do not show one build: {why}"));
     let (mut steps, mut by) = (
@@ -459,6 +542,10 @@ fn linked(
         BTreeMap::<_, Names>::new(),
     );
     let (mut modules, mut trees, mut texts) = (BTreeMap::new(), Vec::new(), BTreeMap::new());
+    let (mut elabs, mut ax_digests) = (
+        BTreeMap::<String, BTreeMap<String, String>>::new(),
+        BTreeMap::<String, BTreeMap<String, String>>::new(),
+    );
     for it in records {
         let (at, bytes) = it?;
         let mut it: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -474,6 +561,14 @@ fn linked(
         }
         let listed = serde_json::from_value::<Texts>(it["texts"].take());
         texts.insert(root.clone(), listed.ok());
+        if let Ok(elab) =
+            serde_json::from_value::<BTreeMap<String, String>>(it["elaborated"].take())
+        {
+            elabs.insert(root.clone(), elab);
+        }
+        if let Ok(axs) = serde_json::from_value::<BTreeMap<String, String>>(it["axioms"].take()) {
+            ax_digests.insert(root.clone(), axs);
+        }
         modules.extend(checked.into_iter().map(|it| (it, trees.len())));
         trees.push((root.clone(), lines));
         by.entry(wrote).or_default().insert(root);
@@ -539,6 +634,53 @@ fn linked(
             return no(beneath[module].0, why);
         }
     }
+    // Verify canonical elaborated core-term consistency across all recorded steps (`C116` / `E280`):
+    let mut expected_elaborated: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (root, elab) in &elabs {
+        let relevant = below.contains(root) || elab.keys().any(|m| beneath.contains_key(m));
+        if !relevant {
+            continue;
+        }
+        for (module, digest) in elab {
+            if !below.contains(root) && !beneath.contains_key(module) {
+                continue;
+            }
+            if let Some((prev_root, prev_digest)) = expected_elaborated.get(module) {
+                if prev_digest != digest {
+                    let why = format!(
+                        "{prev_root} and {root} elaborated {module} to different core terms"
+                    );
+                    if let Some((axiom, _)) = beneath.get(module) {
+                        return no(axiom, why);
+                    }
+                    return mixed(why);
+                }
+            } else {
+                expected_elaborated.insert(module.clone(), (root.clone(), digest.clone()));
+            }
+        }
+    }
+    let mut expected_axioms: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (root, axs) in &ax_digests {
+        for (axiom, digest) in axs {
+            let allowed = witness.axioms.iter().any(|(a, _)| a == axiom);
+            if !below.contains(root) && !allowed {
+                continue;
+            }
+            if let Some((prev_root, prev_digest)) = expected_axioms.get(axiom) {
+                if prev_digest != digest {
+                    return no(
+                        axiom,
+                        format!(
+                            "{prev_root} and {root} elaborated it to different core statements"
+                        ),
+                    );
+                }
+            } else {
+                expected_axioms.insert(axiom.clone(), (root.clone(), digest.clone()));
+            }
+        }
+    }
     modules.retain(|_, at| below.contains(&trees[*at].0));
     let mut met = BTreeMap::new();
     for (at, (root, lines)) in trees.iter().enumerate() {
@@ -572,5 +714,5 @@ fn linked(
         }
         steps.retain(|root, _| !lowest.contains(root));
     }
-    Ok(())
+    Ok((expected_elaborated, expected_axioms))
 }

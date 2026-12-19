@@ -112,9 +112,23 @@ pub(crate) struct Wholes {
     ends_in: std::sync::OnceLock<Set<usize>>,
     /// the modules or named blocks that declare the definitions at which a hash has ended
     ended_in: std::sync::Mutex<BTreeSet<String>>,
+    /// exclusive advisory OS lock held on `cache.dir/.step.lock` while a build step is actively running (`C93`)
+    step_lock: std::sync::Mutex<Option<std::sync::Arc<std::fs::File>>>,
 }
 
 impl Wholes {
+    pub(crate) fn hold_step_lock(&self, lock: std::sync::Arc<std::fs::File>) {
+        if let Ok(mut slot) = self.step_lock.lock() {
+            *slot = Some(lock);
+        }
+    }
+    pub(crate) fn release_step_lock(&self) {
+        if let Ok(mut slot) = self.step_lock.lock()
+            && let Some(lock) = slot.take()
+        {
+            let _ = lock.unlock();
+        }
+    }
     /// Whether the session reads or writes an interface.
     pub(crate) fn over_interfaces(&self) -> bool {
         self.interfaces.get().is_some()

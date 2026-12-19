@@ -1573,6 +1573,103 @@ pub(super) fn have_stayed(table: &Table, below: &Lower) -> Result<(), SessionRef
     }
 }
 
+/// Canonical core-term digests of non-part modules and axioms present in `globals` (`C116` / `E280`).
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_fields,
+    reason = "post-check link record hashing reads finished session items after caching is complete"
+)]
+fn elaborated_digests(
+    graph: &DepGraph,
+    modules: &[ModuleReport],
+    globals: &antt_terms::Globals,
+    stack: antt_terms::StackBudget,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<String, String>,
+) {
+    use antt_terms::globals::{DefBody, ItemRef};
+    use antt_text::hash::Sha256;
+    use antt_text::session::print_items_with_lets;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut full_modules: Vec<&str> = modules
+        .iter()
+        .filter(|m| {
+            m.verdict().builds()
+                && !super::is_builtin_module(&m.name)
+                && graph
+                    .index
+                    .get(&m.name)
+                    .is_some_and(|&k| !graph.mods[k].is_part())
+        })
+        .map(|m| m.name.as_str())
+        .collect();
+    // Match longest module name first so `a.b.x` matches `a.b` rather than `a`.
+    full_modules.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let owner_of = |item_name: &str| -> Option<&str> {
+        let stated = antt_text::names::stated(item_name);
+        full_modules.iter().copied().find(|m| {
+            stated
+                .strip_prefix(m)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+    };
+
+    let mut by_module: BTreeMap<&str, Vec<ItemRef>> =
+        full_modules.iter().map(|&m| (m, Vec::new())).collect();
+    let mut partial_modules: BTreeSet<&str> = BTreeSet::new();
+    let mut axioms: BTreeMap<String, String> = BTreeMap::new();
+
+    for item in globals.item_refs() {
+        let name: &str = match item {
+            ItemRef::Def(d) if globals.is_prelude(d) => continue,
+            ItemRef::Def(d) => {
+                let Some(def) = globals.def(d) else { continue };
+                if def.body.is_assumed()
+                    && let Ok(text) =
+                        print_items_with_lets(globals, &[item], stack, crate::long::shortened)
+                {
+                    let stated = antt_text::names::stated(&def.name).to_string();
+                    axioms.insert(stated, Sha256::digest(text.as_bytes()).to_hex());
+                }
+                if matches!(def.body, DefBody::Withheld) {
+                    if let Some(m) = owner_of(&def.name) {
+                        partial_modules.insert(m);
+                    }
+                    continue;
+                }
+                &def.name
+            }
+            ItemRef::Data(x) => match globals.data(x) {
+                Some(data) => &data.sorts[0].name,
+                None => continue,
+            },
+            ItemRef::Record(r) => match globals.record(r) {
+                Some(rec) => &rec.name,
+                None => continue,
+            },
+        };
+        if let Some(m) = owner_of(name)
+            && let Some(list) = by_module.get_mut(m)
+        {
+            list.push(item);
+        }
+    }
+
+    let mut elaborated: BTreeMap<String, String> = BTreeMap::new();
+    for (m, items) in by_module {
+        if partial_modules.contains(m) {
+            continue;
+        }
+        if let Ok(text) = print_items_with_lets(globals, &items, stack, crate::long::shortened) {
+            elaborated.insert(m.to_string(), Sha256::digest(text.as_bytes()).to_hex());
+        }
+    }
+    (elaborated, axioms)
+}
+
 /// What is printed, or read by an editor, after the check of the named text. `signatures`: of the built-in modules, and of those that were made from their texts.
 pub(super) fn tell_of_the_named(
     (module, told): (&str, &OfTheNamed),
@@ -1944,20 +2041,33 @@ fn check_modules_once(
             (&mut handed_back, &idle),
         )
     });
-    if let (Some(Ok(written)), Some(met)) = (&carried, table.interfaces())
-        && let Some(checked) = met.checked.get()
-    {
-        let shown = graph.shown_above.iter().flat_map(|it| it.keys());
-        let shown = shown.map(|&k| &graph.mods[k].text.name);
-        let lines = graph.tree.lines_to((checked, written), shown, resolve);
-        _ = met.lines.set(lines);
-        if met.lists_texts {
-            _ = met.texts.set(graph.texts_read(&idle, resolve));
+    if let Some(met) = table.interfaces() {
+        let (elab_digests, axiom_digests) =
+            elaborated_digests(&graph, &modules, &globals, opts.limits.stack);
+        if let Some(Ok(written)) = &carried
+            && let Some(checked) = met.checked.get()
+        {
+            let shown = graph.shown_above.iter().flat_map(|it| it.keys());
+            let shown = shown.map(|&k| &graph.mods[k].text.name);
+            let lines = graph.tree.lines_to((checked, written), shown, resolve);
+            _ = met.lines.set(lines);
+            if met.lists_texts {
+                _ = met.texts.set(graph.texts_read(&idle, resolve));
+            }
+            _ = met.elaborated.set(elab_digests.clone());
+            _ = met.axioms.set(axiom_digests.clone());
+        }
+        if let Err(why) = met.verify_elaborated(&elab_digests, &axiom_digests) {
+            (opts.cache.iter()).for_each(|cache| _ = below::remove_the_parts(&cache.dir));
+            table.rests().release_step_lock();
+            return Err(SessionRefused::NotApart(why));
         }
     }
     have_stayed(&table, &graph.below).inspect_err(|_| {
         (opts.cache.iter()).for_each(|cache| _ = below::remove_the_parts(&cache.dir));
+        table.rests().release_step_lock();
     })?;
+    table.rests().release_step_lock();
     // (Nothing reads these now, and the `imports` below need the room. Threads are worth starting only for a large graph.)
     let done = std::mem::take(&mut graph.done);
     side_by_side(if done.len() < 4096 { 0 } else { helpers() }, done, drop);

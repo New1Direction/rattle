@@ -7,5 +7,8 @@ name = "antt-meter"
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+antt-process-sys = { path = "../antt-process-sys" }
+
 [lints]
 workspace = true

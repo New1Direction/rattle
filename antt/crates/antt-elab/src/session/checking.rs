@@ -5276,9 +5276,10 @@ impl<'a> Checking<'a, '_> {
         let beneath = asker
             .filter(|&k| !made_anew && graph.in_order.0 == has && self.stale[k] && !self.again[k]);
         #[cfg(test)]
-        ALL_WAS_GONE_THROUGH.update(|n| {
-            n + usize::from(made_anew || self.walks && beneath.is_none() && asker.is_some())
-        });
+        ALL_WAS_GONE_THROUGH.set(
+            ALL_WAS_GONE_THROUGH.get()
+                + usize::from(made_anew || self.walks && beneath.is_none() && asker.is_some()),
+        );
         if let Some(asker) = beneath {
             let mut entered = Vec::from_iter(had..has);
             entered.sort_by_key(|&k| graph.place[k]);

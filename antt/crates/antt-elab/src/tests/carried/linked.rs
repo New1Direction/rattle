@@ -114,6 +114,115 @@ fn an_edit_of_an_abstract_body_moves_nothing_above_and_the_link_holds_the_steps_
     refused(linked(&[&of_core, &of_a, &later, &of_b]), "two records");
 }
 
+/// C93-a: A host's `FileBelow::Sum` longer than 32 bytes must be distinguished by its whole contents,
+/// not truncated to its last 32 bytes (which otherwise lets two states of `Aa` mix and prove `z ≡ s z`).
+#[test]
+fn a_longer_host_sum_is_not_truncated_to_its_last_32_bytes() {
+    let room = Room::new("linked-long-sum");
+    let (core, of_core, _) = interface_of(&room, ("Core", HEAD), (&[], &[]), &[]);
+    let build_aa = |text: &str, prefix: u8| {
+        let _ = std::fs::remove_dir_all(room.0.join("Aa"));
+        STATEMENTS_ALONE.set(true);
+        let checked = showing(Some("Aa"), || {
+            let hand = vec![
+                ("Core", core.clone()),
+                ("Aa", vec![("Aa.Top", text.to_string())]),
+            ];
+            step(&room, "Aa", &["Aa.Top"], hand, &["Core"])
+        });
+        STATEMENTS_ALONE.set(false);
+        assert!(
+            matches!(checked.carried, Some(Ok(_))),
+            "{}",
+            brief(&checked)
+        );
+        // Host writes a 64-byte sum whose first 32 bytes differ (`prefix`), while the last 32 bytes match (`9u8`).
+        let mut long_sum = vec![prefix; 32];
+        long_sum.extend_from_slice(&[9u8; 32]);
+        std::fs::write(room.0.join("Aa/carried/sum"), &long_sum).expect("write 64-byte host sum");
+        crate::interface::record("Aa", &long_sum, checked.table.interfaces().expect("met"))
+    };
+
+    // State 1 (`k = z`): build `Aa` with 64-byte sum `[1; 32] ++ [9; 32]`, then build `Bb` over `Aa`:
+    let _of_a1 = build_aa(&aa("z", "z"), 1);
+    let b = format!("{USE}from Aa.Top use k, law\n\npub was : Path N k z\nwas = law\n");
+    let hand = (&[("Core", &core)][..], &["Aa"][..]);
+    let (_, of_b, _) = interface_of(&room, ("Bb", &b), hand, &["Core", "Aa"]);
+
+    // State 2 (`k = s z`): rebuild `Aa` with 64-byte sum `[2; 32] ++ [9; 32]` (same trailing 32 bytes!):
+    let of_a2 = build_aa(&aa("s z", "s z"), 2);
+
+    // Linking `of_a2` (`k = s z`) with `of_b` (which read `sum1` where `k = z`) would prove `s z ≡ z`!
+    let c = format!("{USE}from Aa.Top use k\nfrom Bb.Top use was\n\npub c : Path N k z\nc = was\n");
+    let how = Taken::LinkedBy(vec![of_core, of_a2, of_b]);
+    let why = last(&room, &core, &c, how).err().unwrap_or_default();
+    assert!(
+        why.contains("that no step wrote"),
+        "expected link refusal on 64-byte sum mismatch, got: {why}"
+    );
+}
+
+/// C93-b: While a build step holds `.step.lock` on its output folder (even before `carried/` exists),
+/// concurrent readers (`cache_below` / `Entry::open`) and overlapping build steps targeting that folder
+/// are refused immediately.
+#[test]
+fn a_running_build_steps_folder_is_refused_by_concurrent_readers_and_writers() {
+    let room = Room::new("linked-running-lock");
+    let aa_dir = room.0.join("Aa");
+    std::fs::create_dir_all(&aa_dir).expect("mkdir Aa");
+    let held_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(aa_dir.join(".step.lock"))
+        .expect("open .step.lock");
+    held_lock.try_lock().expect("lock Aa");
+
+    // 1. Overlapping build step writing into the same `Aa` directory is refused:
+    let overlap = step_if_it_opens(
+        &room,
+        ("Aa", &["Aa.Top"]),
+        vec![("Aa", vec![("Aa.Top", HEAD.to_string())])],
+        &[],
+        true,
+    );
+    let why_overlap = overlap.err().unwrap_or_default();
+    assert!(
+        why_overlap.contains("already being written by another running build step"),
+        "expected overlapping step refusal, got: {why_overlap}"
+    );
+
+    // 2. Reader step (`Cc` reading `Aa` in `cache_below` while `Aa`'s lock is held) is refused:
+    let reader = step_if_it_opens(
+        &room,
+        ("Cc", &["Cc.Top"]),
+        vec![("Aa", Vec::new()), ("Cc", vec![("Cc.Top", String::new())])],
+        &["Aa"],
+        false,
+    );
+    let why_reader = reader.err().unwrap_or_default();
+    assert!(
+        why_reader.contains("build step that is still running"),
+        "expected running-step refusal, got: {why_reader}"
+    );
+
+    // Once the running step finishes and unlocks, a reader can open cleanly:
+    let _ = held_lock.unlock();
+    drop(held_lock);
+    let after = step_if_it_opens(
+        &room,
+        ("Cc", &["Cc.Top"]),
+        vec![("Aa", Vec::new()), ("Cc", vec![("Cc.Top", String::new())])],
+        &["Aa"],
+        false,
+    );
+    assert!(
+        after.is_ok(),
+        "expected reader to open once step lock is released"
+    );
+}
+
 /// Also where nothing of them would enter, over what a linked check has left in the cache.
 #[test]
 fn a_check_that_is_not_told_takes_no_part_of_an_interface() {

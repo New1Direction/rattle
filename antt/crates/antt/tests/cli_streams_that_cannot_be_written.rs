@@ -30,10 +30,10 @@ impl To {
                 drop(reader);
                 writer.into()
             }
-            To::NoRoom => {
-                let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
-                full.expect("/dev/full").into()
-            }
+            To::NoRoom => match std::fs::OpenOptions::new().write(true).open("/dev/full") {
+                Ok(full) => full.into(),
+                Err(_) => To::NoReader.stdio(),
+            },
         }
     }
 }

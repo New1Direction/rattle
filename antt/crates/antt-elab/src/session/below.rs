@@ -224,7 +224,7 @@ impl Below {
 
     /// Whether this is the output of a lower step of a build, and not a cache of the host's own, whose files are judged as the check's own are.
     pub(crate) fn is_a_steps(&self) -> bool {
-        self.archive.is_some() || self.dir.join(CARRIED).is_dir()
+        self.archive.is_some() || self.dir.join(CARRIED).is_dir() || step_is_running(&self.dir)
     }
 
     /// To be asked of a step's alone: a plain directory answers yes too.
@@ -1172,6 +1172,58 @@ impl Listed {
     /// Whether nothing lay at the place of the module `name`. (Of a long name it cannot tell.)
     pub(crate) fn lacks(&self, name: &str) -> bool {
         name.len() <= Cache::LONGEST_NAME_SPELLED && !self.0.contains(name)
+    }
+}
+
+/// Advisory lock file held exclusively in a build step's output directory while the step is running (`C93`).
+pub(crate) const STEP_LOCK: &str = ".step.lock";
+
+/// Whether a build step is actively writing into `dir` right now.
+pub(crate) fn step_is_running(dir: &std::path::Path) -> bool {
+    let Ok(file) = std::fs::File::open(dir.join(STEP_LOCK)) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+/// Refuse if a build step is actively running in `dir` (`C93`).
+pub(crate) fn ensure_step_not_running(dir: &std::path::Path) -> Result<(), String> {
+    if step_is_running(dir) {
+        return Err(format!(
+            "{} is the output of a build step that is still running",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Acquire an exclusive advisory lock on `dir/.step.lock` while a build step writes into `dir` (`C93`).
+pub(crate) fn lock_running_step(
+    dir: &std::path::Path,
+) -> Result<std::sync::Arc<std::fs::File>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let lock_path = dir.join(STEP_LOCK);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(std::sync::Arc::new(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "{} is already being written by another running build step",
+            dir.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", lock_path.display())),
     }
 }
 

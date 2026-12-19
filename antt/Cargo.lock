@@ -139,6 +139,9 @@ version = "0.0.0"
 [[package]]
 name = "antt-meter"
 version = "0.0.0"
+dependencies = [
+ "antt-process-sys",
+]
 
 [[package]]
 name = "antt-native"

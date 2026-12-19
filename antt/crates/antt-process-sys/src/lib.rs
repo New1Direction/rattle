@@ -102,3 +102,106 @@ pub fn pid_alive(pid: u32) -> bool {
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
+
+/// Resident memory of this process in bytes on macOS (`MACH_TASK_BASIC_INFO`), without allocating or locking.
+pub fn darwin_resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::mach_task_basic_info_data_t =
+            // SAFETY: mach_task_basic_info_data_t is plain integers and valid when zeroed.
+            unsafe { std::mem::zeroed() };
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        // SAFETY: mach_task_self() names this task, and `info` has room for `MACH_TASK_BASIC_INFO_COUNT` natural_t words.
+        let kr = unsafe {
+            #[allow(deprecated)]
+            let task = libc::mach_task_self();
+            libc::task_info(
+                task,
+                libc::MACH_TASK_BASIC_INFO,
+                (&raw mut info).cast::<libc::integer_t>(),
+                &raw mut count,
+            )
+        };
+        (kr == libc::KERN_SUCCESS).then_some(info.resident_size)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Total physical RAM of the machine in bytes on macOS (`CTL_HW` / `HW_MEMSIZE`).
+pub fn darwin_total_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut bytes: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        // SAFETY: `mib` has 2 elements and `bytes` is a valid 8-byte buffer matching `size`.
+        let r = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&raw mut bytes).cast::<libc::c_void>(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (r == 0 && size == std::mem::size_of::<u64>() && bytes > 0).then_some(bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Available reclaimable + free physical memory in bytes on macOS (`HOST_VM_INFO64`).
+pub fn darwin_available_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn mach_host_self() -> libc::mach_port_t;
+            fn host_page_size(
+                host: libc::mach_port_t,
+                out: *mut libc::vm_size_t,
+            ) -> libc::kern_return_t;
+            fn host_statistics64(
+                host: libc::mach_port_t,
+                flavor: libc::integer_t,
+                info: *mut libc::integer_t,
+                count: *mut libc::mach_msg_type_number_t,
+            ) -> libc::kern_return_t;
+        }
+        let mut vm: libc::vm_statistics64_data_t =
+            // SAFETY: vm_statistics64_data_t is plain integer counters and valid when zeroed.
+            unsafe { std::mem::zeroed() };
+        let mut page_size: libc::vm_size_t = 0;
+        let mut count = (std::mem::size_of::<libc::vm_statistics64_data_t>()
+            / std::mem::size_of::<libc::integer_t>())
+            as libc::mach_msg_type_number_t;
+        // SAFETY: mach_host_self() returns the host port; buffers match their declared sizes.
+        let (kr_page, kr_vm) = unsafe {
+            let host = mach_host_self();
+            let kp = host_page_size(host, &raw mut page_size);
+            let kv = host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                (&raw mut vm).cast::<libc::integer_t>(),
+                &raw mut count,
+            );
+            (kp, kv)
+        };
+        if kr_page != libc::KERN_SUCCESS || kr_vm != libc::KERN_SUCCESS || page_size == 0 {
+            return darwin_total_memory_bytes();
+        }
+        let pages = u64::from(vm.free_count)
+            .saturating_add(u64::from(vm.inactive_count))
+            .saturating_add(u64::from(vm.purgeable_count));
+        Some(pages.saturating_mul(page_size as u64))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}

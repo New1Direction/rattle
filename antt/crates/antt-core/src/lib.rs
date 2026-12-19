@@ -240,8 +240,8 @@ fn begin(asked: &Asked, stack: StackBudget, kernel: &str, more: More) -> Result<
         let set = NativeRegistry::new(antt_native::ALL).select(natives);
         g = g.with_natives(set.map_err(|e| (2, in_words(&e).to_string()))?);
     }
-    if kernel == "proved" && !cfg!(target_os = "linux") {
-        let why = "the proved kernel runs on Linux alone; use --kernel new";
+    if kernel == "proved" && !cfg!(any(target_os = "linux", target_os = "macos")) {
+        let why = "the proved kernel runs on Linux and macOS alone; use --kernel new";
         return Err((2, why.into()));
     }
     // (the kernels bind operations by their numbers)

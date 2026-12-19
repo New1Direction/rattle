@@ -6,7 +6,7 @@
 //! exit status 3, whichever part of antt holds the memory. No time is asserted, and nothing turns on
 //! how soon the watching thread runs: each text needs several times SIZE, and would hold it for
 //! seconds or minutes.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 

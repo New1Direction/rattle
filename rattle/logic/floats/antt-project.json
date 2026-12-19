@@ -10,6 +10,8 @@
     "std": "../../antt/lib"
   },
   "native-extensions": [
-    "nat"
+    "char",
+    "nat",
+    "string"
   ]
 }

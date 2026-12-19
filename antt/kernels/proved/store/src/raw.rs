@@ -63,11 +63,16 @@ unsafe extern "C" {
     fn madvise(at: usize, len: usize, advice: i32) -> i32;
 }
 
+#[cfg(target_os = "macos")]
+const MAP_FLAGS: i32 = 0x1042;
+#[cfg(not(target_os = "macos"))]
+const MAP_FLAGS: i32 = 0x4022;
+
 /// Fresh memory at that address, or anywhere if it is 0. It replaces no mapping.
 fn map(at: usize, len: usize) -> Option<usize> {
     // read and write; private, anonymous, not reserved
     // SAFETY: the address is a hint, so nothing that is mapped moves.
-    let base = unsafe { mmap(at, len, 3, 0x4022, -1, 0) };
+    let base = unsafe { mmap(at, len, 3, MAP_FLAGS, -1, 0) };
     if base != usize::MAX && (at != 0 && base != at || (base + len) >> 48 != 0) {
         // SAFETY: it was made just now.
         unsafe { munmap(base, len) };
@@ -78,8 +83,13 @@ fn map(at: usize, len: usize) -> Option<usize> {
 
 /// Asks for large pages past the first 8 MiB.
 fn large_pages(a: &Arena) {
+    #[cfg(target_os = "linux")]
     // SAFETY: the range is within the mapping, or empty, and this advice changes no byte.
-    unsafe { madvise(a.base + (1 << 23), a.size.saturating_sub(1 << 23), 14) };
+    unsafe {
+        madvise(a.base + (1 << 23), a.size.saturating_sub(1 << 23), 14);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = a;
 }
 
 /// # Safety

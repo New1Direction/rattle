@@ -89,6 +89,18 @@ pub(super) fn prelude_over(
     if let Some(words) = below::overlap(opts.cache.as_ref(), &opts.cache_below) {
         return Err(SessionRefused::NotApart(words).into());
     }
+    for lower in opts.cache_below.iter().filter(|it| it.archive.is_none()) {
+        below::ensure_step_not_running(&lower.dir).map_err(SessionRefused::NotApart)?;
+    }
+    let step_lock = match (&opts.cache, &opts.carry) {
+        (Some(cache), Some(own)) if !own.hands_back => {
+            Some(below::lock_running_step(&cache.dir).map_err(SessionRefused::NotApart)?)
+        }
+        _ => None,
+    };
+    if over_interfaces && (writes || how.is_linked()) {
+        opts.session_wanted = true;
+    }
     if let Some(it) = (plugins.interfaces().first()).filter(|_| opts.cache.is_none()) {
         return Err(SessionRefused::NotApart(format!(
             "{} is an interface, which is taken on trust as a cached file is, and this run is without the cache: run it with the cache",
@@ -189,6 +201,9 @@ pub(super) fn prelude_over(
     prelude.table.is_asked_under(&opts);
     if over_interfaces {
         prelude.table.rests().will_be_over(met);
+    }
+    if let Some(lock) = step_lock {
+        prelude.table.rests().hold_step_lock(lock);
     }
     Ok((opts, prelude))
 }

@@ -61,6 +61,9 @@ impl Hold {
 /// The bytes of memory that this process holds resident, if the system says.
 /// It allocates nothing and takes no lock, so a host's `fork` on another thread cannot catch it holding one.
 pub fn resident() -> Option<u64> {
+    if let Some(bytes) = antt_process_sys::darwin_resident_bytes() {
+        return Some(bytes);
+    }
     let mut text = [0u8; 4096];
     let n = (std::fs::File::open("/proc/self/status")
         .ok()?
@@ -107,6 +110,9 @@ fn kib_after(text: &[u8], key: &[u8]) -> Option<u64> {
 /// least limit on a control group that it stands in (cgroup v2 or v1), which is how a container is
 /// held. `None` where the system does not say how much memory the machine has.
 pub fn default_limit() -> Option<u64> {
+    if let Some(total) = antt_process_sys::darwin_total_memory_bytes() {
+        return Some(total / 10 * 9);
+    }
     let groups = groups();
     let limits = groups.iter().filter_map(Group::limit);
     Some(limits.fold(of_the_machine(b"MemTotal:")?, u64::min) / 10 * 9)
@@ -114,6 +120,9 @@ pub fn default_limit() -> Option<u64> {
 
 /// How much more memory this process could have now: what the machine has available or, if that is less, what such a group has left.
 pub fn free() -> Option<u64> {
+    if let Some(available) = antt_process_sys::darwin_available_memory_bytes() {
+        return Some(available);
+    }
     let available = of_the_machine(b"MemAvailable:")?;
     Some(
         groups()

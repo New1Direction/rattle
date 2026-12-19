@@ -379,12 +379,20 @@ fn nf_and_type_say_what_their_answer_rests_on() {
         ])
     );
     // a reader that takes none of the answer still gets the note
-    let full = std::fs::File::options().write(true).open("/dev/full");
+    let unwritable: std::process::Stdio =
+        match std::fs::File::options().write(true).open("/dev/full") {
+            Ok(full) => full.into(),
+            Err(_) => {
+                let (reader, writer) = std::io::pipe().expect("a pipe");
+                drop(reader);
+                writer.into()
+            }
+        };
     let out = Command::new(common::antt_program())
         .args(["nf", "src/Top.antt", "p"])
         .current_dir(&t.dir)
         .env("ANTT_CACHE_DIR", &t.cache)
-        .stdout(full.expect("/dev/full"))
+        .stdout(unwritable)
         .output()
         .expect("antt runs");
     let said = String::from_utf8_lossy(&out.stderr);
