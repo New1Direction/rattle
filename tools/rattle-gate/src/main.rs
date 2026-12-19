@@ -2617,7 +2617,26 @@ fn compute_spec_core_digests(
                 String::from_utf8_lossy(&printed.stderr).trim()
             ));
         }
-        out.push((mod_name, sha256_hex(&printed.stdout)));
+        let raw = String::from_utf8_lossy(&printed.stdout);
+        // Hash only pure OS- & build-ID-independent kernel core terms after `--@ body`:
+        let mut after_body = !raw.contains("\n--@ body ");
+        let mut canonical_core = String::new();
+        for line in raw.lines() {
+            if line.starts_with("--@ body ") {
+                after_body = true;
+                continue;
+            }
+            if !after_body {
+                continue;
+            }
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("--") {
+                continue;
+            }
+            canonical_core.push_str(t);
+            canonical_core.push('\n');
+        }
+        out.push((mod_name, sha256_hex(canonical_core.as_bytes())));
     }
     Ok(out)
 }

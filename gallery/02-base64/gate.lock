@@ -6,7 +6,7 @@ allow_axioms =
 mutants_sha256 = b877feac1b638625489d96ed5d865bcbaa4e1ba69aab0dde18c34116b96b4570
 liveness_sha256 = 0f61ee03e62863e4ff8f81c09e3c8160f38fe7f800d7d247bbe250db07117304
 spec_file_sha256 = src/Spec.antt | 175f719fec10dbf60da4106acbfd1e88323e43511818e498983d8640c8886c95
-spec_core_sha256 = gallery_base64.Spec | 65ed2f593683b05701ac67c925c1e2e461f1a0386162600716def88306a9c182
+spec_core_sha256 = gallery_base64.Spec | 303af87ab7779dce492d98a2ba03263ae184d984bcea7668013fab0be2ab6b10
 theorem_core_sig = gallery_base64.Proof.alphabet_roundtrip | 23fd2c153621d11d8e1b4a07008a0dfeed9ab0c4474b54c3b21b36800ceac2ed | (s : "Prim.Native.Nat.ℕ") → "Prim.Native.Nat.◌<◌" s (\nat 64) → "std.Path.◌≡◌" {0} ("std.Option.Option" {0} "Prim.Native.Nat.ℕ") ("gallery_base64.Impl.ascii_to_sextet" ("gallery_base64.Impl.sextet_to_ascii" s)) ("std.Option.some" s)
 theorem_core_sig = gallery_base64.Proof.triplet_roundtrip | a1f8c576f8b97d989bfe061dbd0ee12f01d3b498a68d61474648f72688be000b | (b0 : "Prim.Native.Nat.ℕ") → (b1 : "Prim.Native.Nat.ℕ") → (b2 : "Prim.Native.Nat.ℕ") → "Prim.Native.Nat.◌<◌" b0 (\nat 256) → "Prim.Native.Nat.◌<◌" b1 (\nat 256) → "Prim.Native.Nat.◌<◌" b2 (\nat 256) → "std.Path.◌≡◌" {0} ("std.Option.Option" {0} "gallery_base64.Spec.Triplet") ("gallery_base64.Impl.decode_quartet" ("gallery_base64.Impl.encode_triplet" b0 b1 b2)) ("std.Option.some" record {b0 = b0; b1 = b1; b2 = b2})
-seal_sha256 = c06ae62ffa5846ba31e15c228ba42eec405305bfad144d5523362194bff77bc6
+seal_sha256 = ab75e494aff6083400bd1f89033d325c81d684dafc814ab0910a5dc4a7fdef03
