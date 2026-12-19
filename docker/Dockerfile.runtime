@@ -28,8 +28,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /src/antt/target/release/antt /usr/local/bin/antt
 COPY --from=builder /src/antt/target/release/antt-core /usr/local/bin/antt-core
 COPY --from=builder /src/tools/rattle-gate/target/release/rattle-gate /usr/local/bin/rattle-gate
+COPY antt/third_party /opt/rattle/antt/third_party
 COPY antt/lib /opt/rattle/antt/lib
+COPY antt/port /opt/rattle/antt/port
 COPY gallery /opt/rattle/gallery
+COPY holes /opt/rattle/holes
 COPY HOLES.md /opt/rattle/HOLES.md
 
 ENV ANTT_ROOT=/opt/rattle/antt

@@ -6,7 +6,7 @@
 #   - Stage-5 self-hosted `-O3` static `rattle` compiler (`x86_64-unknown-linux-musl`)
 #   - Static `antt`, `antt-core` (`judge` + `proved` kernels), and `rattle-gate`
 #   - Prebuilt Rattle standard library interfaces (`core.rti`, `os.rti`, `access.rti`, `heap.rti`, `global.rti`, `alloc.rti`, `std.rti`)
-#   - AnTT standard library (`antt/lib`), 10-item `gallery/`, and `HOLES.md`
+#   - AnTT standard library (`antt/lib`, `antt/port`, `antt/third_party`), 10-item `gallery/`, and `HOLES.md`
 #
 # Runs in <4 GiB RAM on Linux and on Apple Silicon Macs (via OrbStack / Colima / Docker Desktop Rosetta 2).
 
@@ -14,6 +14,10 @@ FROM --platform=linux/amd64 ubuntu:24.04
 
 ARG RELEASE_TAG=v0.1.0
 ARG REPO=New1Direction/rattle
+
+LABEL org.opencontainers.image.source="https://github.com/${REPO}"
+LABEL org.opencontainers.image.description="Prebuilt Rattle Stage-5 compiler, AnTT proved kernel, rattle-gate adversary, and 10-item gallery"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -40,7 +44,9 @@ RUN curl -fsSL "https://github.com/${REPO}/releases/download/${RELEASE_TAG}/ratt
     && cp "/tmp/rattle-${RELEASE_TAG}-x86_64-unknown-linux/lib/rattle/"*.rti /opt/rattle/lib/rattle/ \
     && rm -rf /tmp/rattle-linux.tar.gz "/tmp/rattle-${RELEASE_TAG}-x86_64-unknown-linux"
 
+COPY antt/third_party /opt/rattle/antt/third_party
 COPY antt/lib /opt/rattle/antt/lib
+COPY antt/port /opt/rattle/antt/port
 COPY gallery /opt/rattle/gallery
 COPY holes /opt/rattle/holes
 COPY HOLES.md /opt/rattle/HOLES.md
