@@ -21,7 +21,7 @@
 //!   5. `LIVENESS_WITNESS` — Evaluates concrete expressions via `antt nf` (closing Rattle's OOM / stack
 //!      overflow vacuous-totality loophole) and confirms concrete normal forms.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -34,6 +34,7 @@ mod dx;
 mod extract;
 mod hints;
 mod mcp;
+mod python_target;
 mod repair;
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,7 @@ pub(crate) struct Manifest {
     pub(crate) prove_word_bounds: Option<bool>,
     pub(crate) max_input: Option<u64>,
     pub(crate) verify_fuzz: Option<usize>,
+    pub(crate) param_bounds: BTreeMap<(String, String), u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,9 +112,9 @@ pub(crate) struct ToolPaths {
 fn usage() {
     eprintln!(
         "usage:
-  rattle-gate new [--template minimal|codec|loop|slice-metal] <DIR>
+  rattle-gate new [--template minimal|codec|loop|slice-metal|cargo] <DIR>
   rattle-gate init [--template minimal|codec|loop|slice-metal] [DIR]
-  rattle-gate build [--target rust,c,metal] [--out-dir DIR] [PROJECT_DIR]
+  rattle-gate build [--target rust,c,metal,python] [--out-dir DIR] [PROJECT_DIR]
   rattle-gate fmt [--check] [--no-ascii] [PROJECT_DIR_OR_FILE...]
   rattle-gate watch [--once] [PROJECT_DIR]
   rattle-gate explain [--list | <HOLE_CODE>]
@@ -121,7 +123,7 @@ fn usage() {
   rattle-gate check [--json] [--allow-axioms A,B] <SPEC.antt> <IMPL.antt|IMPL.rt> [PROOF.antt]
   rattle-gate lock [--out FILE] [--allow-axioms A,B] <PROJECT_DIR>
   rattle-gate oracle [--json] [--cmd CMD] [--tol EPS] <PROJECT_DIR>
-  rattle-gate extract --target rust|c|metal [--word-bits 32|64] [--prove-word-bounds] [--max-input M] [--out FILE] [--verify-fuzz N] <PROJECT_DIR>
+  rattle-gate extract --target rust|c|metal|python [--word-bits 32|64] [--prove-word-bounds] [--max-input M] [--param-bound fn.p=M] [--out FILE] [--verify-fuzz N] <PROJECT_DIR>
   rattle-gate repair-step [--locked] [--lock-file FILE] <PROJECT_DIR>
   rattle-gate mcp
   rattle-gate doctor
@@ -931,6 +933,27 @@ pub(crate) fn load_manifest(path: &Path) -> Result<Manifest, String> {
                     )
                 })?;
                 m.verify_fuzz = Some(vf);
+            }
+            "param_bound" => {
+                let parts: Vec<&str> = val.splitn(2, '|').map(str::trim).collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "gate.manifest:{}: `param_bound` expects `<fn>.<param> | <max_val>`",
+                        lineno + 1
+                    ));
+                }
+                let bound_val: u64 = parts[1].parse().map_err(|_| {
+                    format!(
+                        "gate.manifest:{}: invalid `param_bound` integer `{}`",
+                        lineno + 1,
+                        parts[1]
+                    )
+                })?;
+                let (fn_pat, p_pat) = match parts[0].split_once('.') {
+                    Some((f, p)) => (f.trim().replace('-', "_"), p.trim().replace('-', "_")),
+                    None => ("*".to_string(), parts[0].trim().replace('-', "_")),
+                };
+                m.param_bounds.insert((fn_pat, p_pat), bound_val);
             }
             other => {
                 return Err(format!(

@@ -12,7 +12,7 @@
 
 FROM --platform=linux/amd64 ubuntu:24.04
 
-ARG RELEASE_TAG=v0.5.0
+ARG RELEASE_TAG=v0.6.0
 ARG REPO=New1Direction/rattle
 
 LABEL org.opencontainers.image.source="https://github.com/${REPO}"
@@ -50,6 +50,7 @@ COPY antt/port /opt/rattle/antt/port
 COPY gallery /opt/rattle/gallery
 COPY examples/bounded-loop-fold /opt/rattle/examples/bounded-loop-fold
 COPY examples/verified-slice-kernels /opt/rattle/examples/verified-slice-kernels
+COPY examples/flagship-crypto-gemv /opt/rattle/examples/flagship-crypto-gemv
 COPY docs /opt/rattle/docs
 COPY skills /opt/rattle/skills
 COPY editors /opt/rattle/editors

@@ -468,8 +468,8 @@ fn parse_core_fn_signature(
     if segs.is_empty() {
         return None;
     }
-    // Return type cannot be `SliceNat` (zero-allocation contract)
-    let ret = parse_core_type(segs.last()?, false, rec_by_qual, enum_by_qual)?;
+    // Return type allows `SliceNat` (`List ℕ`) for `tabulate_range` output-buffer / GPU grid kernels
+    let ret = parse_core_type(segs.last()?, true, rec_by_qual, enum_by_qual)?;
     let mut params = Vec::new();
     for seg in &segs[..segs.len() - 1] {
         let s = strip_outer_parens(seg);
@@ -562,7 +562,7 @@ fn collect_module_core_bodies(
                     None
                 };
                 if let Some(fn_raw) = target_fn
-                    && fn_raw != "fold_range"
+                    && !matches!(fn_raw, "fold_range" | "tabulate_range")
                     && let Ok(ct) =
                         tokenize_core(&body_str).and_then(|toks| CoreParser::new(toks).parse_full())
                 {
@@ -644,13 +644,21 @@ fn parse_and_lower_core_fns(
         let parsed_term =
             tokenize_core(&body_str).and_then(|toks| CoreParser::new(toks).parse_full());
 
-        if raw_name != "fold_range"
+        if !matches!(raw_name.as_str(), "fold_range" | "tabulate_range")
             && let Ok(ref ct) = parsed_term
         {
             all_local_bodies.insert(format!("{}.{}", ctx.impl_mod, raw_name), ct.clone());
         }
 
         if !is_pub {
+            continue;
+        }
+
+        if raw_name == "tabulate_range" {
+            skipped.push((
+                raw_name,
+                "structural output-buffer / GPU grid combinator (lowered inline)".to_string(),
+            ));
             continue;
         }
 
@@ -740,8 +748,21 @@ fn parse_and_lower_core_fns(
 
         match lower_norm_to_ir(&norm, ctx, &fn_arities, &mut fresh_id) {
             Ok(mut ir_body) => {
+                if ret_ty == IrType::SliceNat && !is_tabulate_return_expr(&ir_body) {
+                    let pretty = sig_str
+                        .replace("\"std.List.Defs.List\" {0} \"Prim.Native.Nat.ℕ\"", "List ℕ")
+                        .replace("\"Prim.Native.Nat.ℕ\"", "ℕ")
+                        .replace("\"std.Bool.Bool\"", "Bool");
+                    skipped.push((
+                        raw_name,
+                        format!("unsupported non-scalar/list type in ` {pretty}`"),
+                    ));
+                    continue;
+                }
                 annotate_expr_types(&mut ir_body, Some(&ret_ty), &ctx.rec_map);
-                fn_arities.insert(clean_name.clone(), params.len());
+                if ret_ty != IrType::SliceNat {
+                    fn_arities.insert(clean_name.clone(), params.len());
+                }
                 fns.push(IrFn {
                     name: clean_name,
                     params,
@@ -750,12 +771,32 @@ fn parse_and_lower_core_fns(
                 });
             }
             Err(e) => {
-                skipped.push((raw_name, format!("unsupported core body expression: {e}")));
+                if ret_ty == IrType::SliceNat {
+                    let pretty = sig_str
+                        .replace("\"std.List.Defs.List\" {0} \"Prim.Native.Nat.ℕ\"", "List ℕ")
+                        .replace("\"Prim.Native.Nat.ℕ\"", "ℕ")
+                        .replace("\"std.Bool.Bool\"", "Bool");
+                    skipped.push((
+                        raw_name,
+                        format!("unsupported non-scalar/list type in ` {pretty}`"),
+                    ));
+                } else {
+                    skipped.push((raw_name, format!("unsupported core body expression: {e}")));
+                }
             }
         }
     }
 
     (fns, skipped)
+}
+
+fn is_tabulate_return_expr(e: &IrExpr) -> bool {
+    match e {
+        IrExpr::TabulateRange { .. } => true,
+        IrExpr::Let(_, _, body) => is_tabulate_return_expr(body),
+        IrExpr::Cond(_, t, f) => is_tabulate_return_expr(t) && is_tabulate_return_expr(f),
+        _ => false,
+    }
 }
 
 fn parse_def_sig_line(line: &str) -> Option<(String, bool, String)> {
@@ -1253,7 +1294,7 @@ fn normalize_core(
     fresh_id: &mut usize,
     depth: usize,
 ) -> Result<CoreTerm, String> {
-    if depth > 160 {
+    if depth > 600 {
         return Err("core beta-reduction exceeded depth bound".to_string());
     }
     match term {
@@ -1274,9 +1315,10 @@ fn normalize_core(
             let is_impl_sym = s.starts_with(&format!("{}.", ctx.impl_mod));
             let short = sanitize_ident(&short_tail(s));
             let allow_inline = if is_impl_sym {
-                short != "fold_range" && !extracted_fns.contains_key(&short)
+                !matches!(short.as_str(), "fold_range" | "tabulate_range")
+                    && !extracted_fns.contains_key(&short)
             } else {
-                short != "fold_range"
+                !matches!(short.as_str(), "fold_range" | "tabulate_range")
             };
             if allow_inline
                 && !ctx.variant_by_qual.contains_key(s)
@@ -1462,6 +1504,28 @@ fn normalize_core(
                         v1,
                         Box::new(CoreTerm::Lam(v2, Box::new(norm_body))),
                     ));
+                    return Ok(CoreTerm::App(h.clone(), new_args));
+                }
+            }
+            if let CoreTerm::App(ref h, ref nargs) = acc
+                && let CoreTerm::Sym(s) = &**h
+                && short_tail(s) == "tabulate_range"
+                && nargs.len() >= 2
+            {
+                let elem_arg = nargs.last().unwrap();
+                if !matches!(elem_arg, CoreTerm::Lam(_, _)) {
+                    let (v1, eta_body) = unpack_lam1(elem_arg, fresh_id)?;
+                    let norm_body = normalize_core(
+                        &eta_body,
+                        &BTreeMap::new(),
+                        ctx,
+                        local_bodies,
+                        &BTreeMap::new(),
+                        fresh_id,
+                        depth + 1,
+                    )?;
+                    let mut new_args = nargs[..nargs.len() - 1].to_vec();
+                    new_args.push(CoreTerm::Lam(v1, Box::new(norm_body)));
                     return Ok(CoreTerm::App(h.clone(), new_args));
                 }
             }
@@ -1887,6 +1951,11 @@ fn lower_norm_to_ir(
             "std.Bool.true" => Ok(IrExpr::BoolLit(true)),
             "std.Bool.false" => Ok(IrExpr::BoolLit(false)),
             "std.Option.none" => Ok(IrExpr::NoneLit(None)),
+            "std.List.Defs.[]" | "std.List.[]" => Ok(IrExpr::TabulateRange {
+                count: Box::new(IrExpr::NatLit(0)),
+                idx_var: "_rg_empty".to_string(),
+                body: Box::new(IrExpr::NatLit(0)),
+            }),
             other => {
                 if let Some((ename, vname)) = ctx.variant_by_qual.get(other) {
                     return Ok(IrExpr::EnumLit {
@@ -2098,6 +2167,11 @@ fn lower_app_to_ir(
                 Ok(IrExpr::Cond(Box::new(c), Box::new(t), Box::new(f)))
             }
             "std.Option.none" => Ok(IrExpr::NoneLit(None)),
+            "std.List.Defs.[]" | "std.List.[]" => Ok(IrExpr::TabulateRange {
+                count: Box::new(IrExpr::NatLit(0)),
+                idx_var: "_rg_empty".to_string(),
+                body: Box::new(IrExpr::NatLit(0)),
+            }),
             "std.Option.some" if !args.is_empty() => {
                 let v = lower_norm_to_ir(args.last().unwrap(), ctx, extracted_fns, fresh_id)?;
                 Ok(IrExpr::SomeVal(Box::new(v)))
@@ -2128,6 +2202,18 @@ fn lower_app_to_ir(
                 })
             }
             other => {
+                // `tabulate_range <count> (λ gid. elem)`
+                if short_tail(other) == "tabulate_range" && args.len() >= 2 {
+                    let n = args.len();
+                    let count = lower_norm_to_ir(&args[n - 2], ctx, extracted_fns, fresh_id)?;
+                    let (idx_var, body_core) = unpack_lam1(&args[n - 1], fresh_id)?;
+                    let body = lower_norm_to_ir(&body_core, ctx, extracted_fns, fresh_id)?;
+                    return Ok(IrExpr::TabulateRange {
+                        count: Box::new(count),
+                        idx_var,
+                        body: Box::new(body),
+                    });
+                }
                 // `fold_range [TypeArg] <count> <init> (λ acc idx. step)`
                 if short_tail(other) == "fold_range" && args.len() >= 3 {
                     let n = args.len();

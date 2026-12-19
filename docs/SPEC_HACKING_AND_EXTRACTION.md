@@ -4,9 +4,9 @@ When an AI coding agent is asked to implement and formally prove a program again
 
 In an unconstrained or partially constrained workspace, optimizing for `antt check src == 0` turns specification weaknesses, lexer quirks, transitive facade exports, and theorem-signature narrowing into a reward-hacking surface. Furthermore, once a functional specification *is* genuinely proved over mathematical natural numbers (`ℕ`), translating it by hand into C, Rust, or Metal GPU shaders re-introduces fixed-width (`u32` / `u64`) integer overflow and transcription bugs.
 
-`rattle-gate` (`v0.5.0`) closes both halves of this gap:
+`rattle-gate` (`v0.6.0`) closes both halves of this gap:
 1. **Locked Adversarial Verification & Live Unassisted LLM Convergence (`rattle-gate lock` + `check --locked` + `mcp`):** Six orthogonal clean-room dual-kernel and specification-adversary gates that raise empirical LLM spec-hacking detection from **`0%` (`antt check src`) → `20%` (`+antt-core --kernel proved`) → `80%` (unlocked adversary) → `100%` (`50/50`, `--locked`)**, and in a **24-trajectory live unassisted `flash` LLM blank-slate synthesis study** ([`bench/live-llm-mcp/`](../bench/live-llm-mcp/README.md)) eliminate the **`33.3%` (`4/12`) silent spec-drift & machine-UB rate** admitted by raw `antt check == 0` (`12/12` `100%` verified 32-bit extraction under `Locked MCP` vs `8/12` `66.7%` under `Unlocked`).
-2. **Elaborated Kernel-Core (`.core.antt`), Proved Bitwise/Shift & Zero-OOB Slice/Metal Kernel Extraction (`rattle-gate extract --prove-word-bounds`):** Lowers directly from AnTT's elaborated core terms (`antt print` → [`core_ir.rs`](../tools/rattle-gate/src/core_ir.rs))—supporting algebraic `data` enums, multi-clause pattern matching, primitive `ℕ` recursion & `fold_range` loops with synthesized fixed-point loop invariants, hardware bitwise/shift lowering (`&`, `|`, `^`, `<<`, `>>` via `native.Bits.bit_laws`), and zero-copy `List ℕ` slice buffers (`&[Word]`, `const rg_word_t*`, and standalone `kernel void` Apple Metal compute shaders)—proving fixed-width word-overflow freedom (`WORD_BOUND_UNPROVED`), shift-width UB freedom (`SHIFT_WIDTH_UNPROVED`), and zero-OOB slice indexing (`SLICE_OOB_UNPROVED`) in dual-kernel AnTT before cross-checking on the live Apple M4 GPU.
+2. **Elaborated Kernel-Core (`.core.antt`), Wrapping ARX, Zero-OOB Output Slices & Multi-Thread Metal / Python Extraction (`rattle-gate extract --prove-word-bounds`):** Lowers directly from AnTT's elaborated core terms (`antt print` → [`core_ir.rs`](../tools/rattle-gate/src/core_ir.rs))—supporting algebraic `data` enums, multi-clause pattern matching, primitive `ℕ` recursion & `fold_range` loops (fixed-point & indexed linear invariants), hardware bitwise/shift & wrapping 32/64-bit ARX lowering, zero-copy `List ℕ` input slices, `tabulate_range` zero-OOB output buffers (`&mut [Word]`, `rg_word_t*`, zero-copy Python `ctypes`/NumPy `out=`, and multi-thread `uint _rg_gid [[thread_position_in_grid]]` Apple Metal GPU compute grids), and drop-in Cargo integration (`rattle-gate new --template cargo`)—proving fixed-width word-overflow freedom (`WORD_BOUND_UNPROVED`), shift-width UB freedom (`SHIFT_WIDTH_UNPROVED`), and zero-OOB slice indexing (`SLICE_OOB_UNPROVED`) in dual-kernel AnTT before cross-checking on the live Apple M4 GPU.
 
 ---
 
@@ -128,6 +128,23 @@ In `v0.4.0`, [`tools/rattle-gate/src/core_ir.rs`](../tools/rattle-gate/src/core_
 2. **Proved Bitwise & Shift Lowering (`&`, `|`, `^`, `<<`, `>>`):** `Prim.Native.Nat.{bit_and, bit_or, bit_xor}` and power-of-two `* (2 ^ k)` / `/ (2 ^ k)` lower to hardware bitwise/shift operators while `GateWordBounds.antt` proves both shift-width UB-freedom (`k < W`, rejecting `x << 32` on 32-bit targets with `[HOLE: SHIFT_WIDTH_UNPROVED]`) and shift-overflow freedom (`a * (2 ^ k) ≤ 2^W - 1`) via `native.Bits.bit_laws`.
 3. **Proved Zero-OOB `List ℕ` Slice Buffers & Standalone `kernel void` Metal Shaders:** Read-only `List ℕ` inputs (`native.List.{length, get_or, get_elem?}`) lower to `&[Word]` in Safe Rust, `const rg_word_t *xs, rg_word_t xs_len` in C11, and `device const rg_word_t *xs` + standalone `kernel void <fn>_kernel(...)` GPU compute entrypoints in Apple Metal. Under `--prove-word-bounds`, every `get_or xs idx def` must pass a dual-kernel theorem `idx < length xs` (rejecting off-by-one or unguarded reads with `[HOLE: SLICE_OOB_UNPROVED]`) before emitting zero-branch `xs[idx]` indexing, fuzz-tested live on the Apple M4 GPU via shared `MTLBuffer` pools.
 
+### 4.4 Proved `tabulate_range` Output Buffers, Multi-Thread Metal GPU Grids, Wrapping ARX Ops & Python/Cargo Integration (`v0.6.0`)
+
+In `v0.6.0`, `rattle-gate` extends verified `.core.antt` extraction from scalar/record-returning functions to **zero-allocation mutable output slices, true multi-thread GPU compute grids, cryptographic ARX primitives, and drop-in Cargo/Python workflows** ([`examples/flagship-crypto-gemv/`](../examples/flagship-crypto-gemv/README.md)):
+1. **Verified `tabulate_range` Output Buffers & Multi-Thread Apple Metal Compute Grids:**
+   - Total `List ℕ`-returning functions built via `tabulate_range : ℕ → (ℕ → ℕ) → List ℕ` (wrapped in outer `let` bindings and `cond` guards, dual-kernel checked against spoofing via `GateTabulateRangeCheck.antt`) lower to zero-allocation `pub fn <fn>(..., _rg_out: &mut [Word]) -> Word` in Safe Rust, `RG_OUT_SLICE_PTR _rg_out, rg_word_t _rg_out_cap` in C11, and **true data-parallel multi-thread GPU compute shaders** (`kernel void <fn>_kernel(..., uint _rg_gid [[thread_position_in_grid]])`) in Apple Metal where each GPU thread `_rg_gid` computes `_rg_out[_rg_gid]` in parallel across SIMDgroups.
+   - Differential fuzzing (`--verify-fuzz N`) dispatches 256 concurrent Apple M4 GPU threads (`8` SIMDgroups) per fuzz vector and compares the entire output buffer against `antt nf` via a rolling Mersenne prime hash (`P = 2_147_483_647`).
+2. **Word-Width Wrapping ARX Lowering, Indexed Linear Loop Invariants & Per-Parameter Bounds:**
+   - Explicit modular ring idioms (`bit_and (a + b) (2^W - 1)` / `(a + b) % 2^W`, and similarly `*` and `<<`) specialize to single-instruction `wrapping_add`, `wrapping_mul`, and `(rg_word_t)(a << k)` while still enforcing dual-kernel `SHIFT_WIDTH_UNPROVED` (`k < W`) proofs.
+   - `GateWordBounds.antt` synthesizes both constant fixed-point (`acc ≤ U`) and **indexed linear accumulation invariants** (`init ≤ U_0`, `U_0 + count * Δ ≤ 2^W - 1`, `acc ≤ U_0 + i * Δ → step(acc, i) ≤ U_0 + (i + 1) * Δ`), plus per-parameter refinement bounds (`param_bound = fn.param | max_val` in `gate.manifest` or `--param-bound fn.param=MAX`).
+3. **Zero-Friction Cargo (`--template cargo`) & Python `ctypes`/NumPy (`--target python`) Drop-In Integration:**
+   - `rattle-gate new <dir> --template cargo` scaffolds a zero-dependency Rust Cargo crate whose `build.rs` runs `rattle-gate check --locked verified` and extracts outer-attributed `#[forbid(unsafe_code)]` Rust into `$OUT_DIR/verified.rs` so `cargo test` verifies and runs in one command.
+   - `rattle-gate extract --target python` compiles an `-O3` shared library (`lib<stem>.dylib`/`.so`) and generates a zero-dependency typed Python 3 `ctypes` wrapper supporting Python lists, `bytes`, and zero-copy NumPy `ndarray` buffers (`__array_interface__`).
+4. **Flagship Measured Throughput on Apple M4 ([`examples/flagship-crypto-gemv/`](../examples/flagship-crypto-gemv/README.md), 92/92 proved 32-bit obligations):**
+   - **IETF RFC-8439 §2.3.2 ChaCha20 (20 rounds):** **`906.8–943.3 MiB/s`** extracted C11 (`~1.00×` parity with handwritten `-O3` C11) and **`925.7 MiB/s`** Safe Rust (`#![forbid(unsafe_code)]`).
+   - **IEEE 802.3 CRC-32:** **`142.2–143.3 MiB/s`** extracted C11 (`~1.00×` parity with handwritten bitwise C11) and **`486.7 MiB/s`** Safe Rust.
+   - **Q8 Row-GEMV:** **`36.71 GOPS`** extracted C11 (`1.03×` vs handwritten `-O3` C11), **`34.36 GOPS`** Safe Rust, **`29.78 GOPS`** Python `ctypes` (**`506.8×` speedup** over pure Python), and **`37.72 GOPS`** across **4,096 concurrent Apple M4 Metal GPU threads** (`4096 × 512`).
+
 ---
 
 ## 5. Production Validation: 15.7B DeepSeek-V2-Lite Q4 on Apple M4 Metal
@@ -148,7 +165,10 @@ In [`examples/m4-metal-dsv2-decode/`](../examples/m4-metal-dsv2-decode/README.md
 ./gallery/verify_all.sh
 ./examples/bounded-loop-fold/verify.sh
 ./examples/verified-slice-kernels/verify.sh
+./examples/flagship-crypto-gemv/verify.sh
+./examples/flagship-crypto-gemv/bench_throughput.sh
 ./examples/m4-metal-dsv2-decode/verify.sh
+./tests/dx_smoke.sh
 ./bench/spec-hacking/run_eval.sh
 ./bench/locked-repair/run_eval.sh
 ./bench/blank-slate/run_eval.sh

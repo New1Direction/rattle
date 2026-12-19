@@ -30,12 +30,19 @@ rattle-gate build
 1. **6-Gate Locked Verification (`rattle-gate check --locked`):** Checks your proof from scratch with both independent AnTT kernels (`judge` + `proved`, `0` axioms), verifies `gate.lock` so neither `Spec.antt` nor theorem types drifted, tests theorem preconditions for `⊢ ⊥` vacuity, mutates your implementation (`0`, `1`, `arg0`, etc.) to prove your spec isn't weak, and runs concrete `antt nf` liveness witnesses.
 2. **Proved-Bounds Multi-Target Extraction (`build/my_clamp.rs` & `build/my_clamp.h`):** Synthesizes and dual-kernel proves 32-bit overflow-freedom across `[0, 3_000_000_000]`, emits zero-overhead `#![forbid(unsafe_code)]` Rust and C11 headers, and differentially fuzz-tests 25 inputs per function against AnTT's verified normalizer.
 
-Want a zero-OOB GPU compute shader (`kernel void`) or a binary protocol codec instead?
+Want a drop-in **Rust Cargo crate** (`cargo test` out-of-the-box), a zero-OOB **Apple Metal GPU compute shader** (`kernel void`), or a binary protocol codec instead?
 
 ```sh
+rattle-gate new my-crate   --template cargo         # standard Rust Cargo crate (build.rs + verified/ + `cargo test`)!
 rattle-gate new my-gpu-dot --template slice-metal   # extracts Safe Rust + C11 + Apple Metal kernel!
 rattle-gate new my-packet  --template codec         # record + Option round-trip encoder/decoder
 rattle-gate new my-loop    --template loop          # bounded fold_range imperative loop
+```
+
+Need a **zero-dependency Python 3 `ctypes` / NumPy wrapper** compiled to a native `-O3` `.dylib` / `.so`?
+
+```sh
+rattle-gate build --target rust,c,metal,python
 ```
 
 ---

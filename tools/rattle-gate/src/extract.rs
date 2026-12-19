@@ -23,6 +23,7 @@ pub(crate) enum ExtractTarget {
     Rust,
     C,
     Metal,
+    Python,
 }
 
 impl ExtractTarget {
@@ -31,6 +32,7 @@ impl ExtractTarget {
             "rust" | "rs" => Some(Self::Rust),
             "c" | "cpp" | "cxx" | "h" => Some(Self::C),
             "metal" | "msl" => Some(Self::Metal),
+            "python" | "py" => Some(Self::Python),
             _ => None,
         }
     }
@@ -40,6 +42,7 @@ impl ExtractTarget {
             Self::Rust => "rust",
             Self::C => "c",
             Self::Metal => "metal",
+            Self::Python => "python",
         }
     }
 }
@@ -83,6 +86,9 @@ pub(crate) enum BinOp {
     Mul,
     Div,
     Mod,
+    WrapAdd,
+    WrapMul,
+    WrapShl,
     BitAnd,
     BitOr,
     BitXor,
@@ -134,6 +140,11 @@ pub(crate) enum IrExpr {
         idx_var: String,
         step: Box<IrExpr>,
     },
+    TabulateRange {
+        count: Box<IrExpr>,
+        idx_var: String,
+        body: Box<IrExpr>,
+    },
     SliceLen(String),
     SliceGetOr {
         slice_var: String,
@@ -166,6 +177,7 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
     let mut max_input: u64 = 2048;
     let mut prove_word_bounds = false;
     let mut skip_check = false;
+    let mut cli_param_bounds: BTreeMap<(String, String), u64> = BTreeMap::new();
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -174,12 +186,12 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
             "--target" | "-t" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("rattle-gate: `--target` expects `rust`, `c`, or `metal`");
+                    eprintln!("rattle-gate: `--target` expects `rust`, `c`, `metal`, or `python`");
                     return ExitCode::from(2);
                 }
                 let Some(t) = ExtractTarget::parse(&args[i]) else {
                     eprintln!(
-                        "rattle-gate: unsupported `--target {}` (expected `rust`, `c`, or `metal`)",
+                        "rattle-gate: unsupported `--target {}` (expected `rust`, `c`, `metal`, or `python`)",
                         args[i]
                     );
                     return ExitCode::from(2);
@@ -239,6 +251,29 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
             }
             "--prove-word-bounds" => prove_word_bounds = true,
             "--skip-check" => skip_check = true,
+            "--param-bound" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("rattle-gate: `--param-bound` expects `<fn>.<param>=<max>`");
+                    return ExitCode::from(2);
+                }
+                let Some((lhs, rhs)) = args[i].split_once('=') else {
+                    eprintln!(
+                        "rattle-gate: `--param-bound` expects `<fn>.<param>=<max>`, got `{}`",
+                        args[i]
+                    );
+                    return ExitCode::from(2);
+                };
+                let Ok(bound_val) = rhs.trim().parse::<u64>() else {
+                    eprintln!("rattle-gate: invalid `--param-bound` integer `{rhs}`");
+                    return ExitCode::from(2);
+                };
+                let (fn_pat, p_pat) = match lhs.trim().split_once('.') {
+                    Some((f, p)) => (f.trim().replace('-', "_"), p.trim().replace('-', "_")),
+                    None => ("*".to_string(), lhs.trim().replace('-', "_")),
+                };
+                cli_param_bounds.insert((fn_pat, p_pat), bound_val);
+            }
             flag if flag.starts_with('-') => {
                 eprintln!("rattle-gate: unknown flag `{flag}` for `extract`");
                 return ExitCode::from(2);
@@ -249,7 +284,7 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
     }
 
     let Some(target) = target else {
-        eprintln!("rattle-gate: `extract` requires `--target rust|c|metal`");
+        eprintln!("rattle-gate: `extract` requires `--target rust|c|metal|python`");
         return ExitCode::from(2);
     };
     if positional.len() != 1 || !Path::new(&positional[0]).is_dir() {
@@ -281,6 +316,9 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+    for (k, v) in cli_param_bounds {
+        manifest.param_bounds.insert(k, v);
+    }
 
     // 1. Verify project soundness first (dual-kernel + lockfile if `gate.lock` exists)
     if !skip_check {
@@ -329,7 +367,7 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
 
     // 2. Lower directly from AnTT's elaborated kernel core terms (`antt print` -> `.core.antt`),
     // falling back to surface parsing only if core printing is unavailable.
-    let ir = match crate::core_ir::parse_project_core_ir(
+    let mut ir = match crate::core_ir::parse_project_core_ir(
         &tools,
         &proj_sandbox,
         &cache_sandbox,
@@ -351,8 +389,9 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
+    specialize_word_wrapping_ops(&mut ir, word_bits);
 
-    // 2b. Verify `fold_range` definitional equations if `fold_range` was defined in `Impl.antt` and called
+    // 2b. Verify `fold_range` / `tabulate_range` definitional equations if defined in `Impl.antt` and called
     if !skip_check
         && ir_has_defined_fold_range(&ir)
         && ir_uses_fold_range(&ir)
@@ -362,6 +401,17 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
         let _ = fs::remove_dir_all(&sandbox);
         eprintln!("FAIL  {target_label} [FOLD-RANGE]");
         eprintln!("  [HOLE: FOLD_RANGE_UNSOUND] {e}");
+        return ExitCode::from(1);
+    }
+    if !skip_check
+        && ir_has_defined_tabulate_range(&ir)
+        && ir_uses_tabulate_range(&ir)
+        && let Err(e) =
+            verify_tabulate_range_equations(&tools, &proj_sandbox, &cache_sandbox, &manifest, &ir)
+    {
+        let _ = fs::remove_dir_all(&sandbox);
+        eprintln!("FAIL  {target_label} [TABULATE-RANGE]");
+        eprintln!("  [HOLE: TABULATE_RANGE_UNSOUND] {e}");
         return ExitCode::from(1);
     }
 
@@ -394,14 +444,31 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
         None
     };
 
-    // 3. Emit target code (`rust`, `c`, or `metal`)
+    // 3. Emit target code (`rust`, `c`, `metal`, or `python`)
+    let py_stem = crate::python_target::stem_from_out_path(out_file.as_deref(), &ir.impl_mod);
+    let py_c_shim = if target == ExtractTarget::Python {
+        Some(crate::python_target::emit_python_c_shim(
+            &ir,
+            word_bits,
+            proved_bounds,
+        ))
+    } else {
+        None
+    };
     let emitted = match target {
         ExtractTarget::Rust => emit_rust(&ir, word_bits, proved_bounds),
         ExtractTarget::C => emit_c_or_metal(&ir, word_bits, false, proved_bounds),
         ExtractTarget::Metal => emit_c_or_metal(&ir, word_bits, true, proved_bounds),
+        ExtractTarget::Python => crate::python_target::emit_python_module(
+            &ir,
+            &py_stem,
+            word_bits,
+            proved_bounds,
+            py_c_shim.as_deref().unwrap_or(""),
+        ),
     };
 
-    // 4. Optional `--verify-fuzz N`: batch `antt nf` vs compiled native / Apple M4 Metal GPU test!
+    // 4. Optional `--verify-fuzz N`: batch `antt nf` vs compiled native / Apple M4 Metal GPU / Python test!
     if fuzz_count > 0
         && let Err(e) = run_extract_fuzz_oracle(
             &tools,
@@ -412,14 +479,32 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
             target,
             word_bits,
             &emitted,
+            py_c_shim.as_deref(),
             fuzz_count,
             max_input,
+            &manifest.param_bounds,
         )
     {
         let _ = fs::remove_dir_all(&sandbox);
         eprintln!("FAIL  {target_label} [EXTRACT-FUZZ]");
         eprintln!("  [HOLE: EXTRACT_FUZZ_DIVERGENCE] {e}");
         return ExitCode::from(1);
+    }
+
+    if let (ExtractTarget::Python, Some(path), Some(c_shim)) =
+        (target, out_file.as_ref(), py_c_shim.as_deref())
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let lib_path = parent.join(crate::python_target::shared_lib_filename(&py_stem));
+        if let Err(e) = crate::python_target::compile_python_shared_lib(c_shim, &lib_path, &sandbox)
+        {
+            let _ = fs::remove_dir_all(&sandbox);
+            eprintln!("rattle-gate extract: {e}");
+            return ExitCode::from(1);
+        }
     }
 
     let elapsed = started.elapsed().as_secs_f64();
@@ -1048,6 +1133,10 @@ pub(crate) fn annotate_expr_types(
             annotate_expr_types(init, expected, rec_map);
             annotate_expr_types(step, expected, rec_map);
         }
+        IrExpr::TabulateRange { count, body, .. } => {
+            annotate_expr_types(count, Some(&IrType::Nat), rec_map);
+            annotate_expr_types(body, Some(&IrType::Nat), rec_map);
+        }
         IrExpr::SliceGetOr { idx, default, .. } => {
             annotate_expr_types(idx, Some(&IrType::Nat), rec_map);
             annotate_expr_types(default, Some(&IrType::Nat), rec_map);
@@ -1597,6 +1686,205 @@ pub(crate) fn sanitize_ident(s: &str) -> String {
     s.replace('-', "_")
 }
 
+fn specialize_word_wrapping_ops(ir: &mut IrModule, word_bits: u32) {
+    for f in &mut ir.fns {
+        f.body = specialize_word_wrapping_expr(&f.body, word_bits);
+    }
+}
+
+fn specialize_word_wrapping_expr(e: &IrExpr, word_bits: u32) -> IrExpr {
+    let word_max: u64 = if word_bits == 32 {
+        u32::MAX as u64
+    } else {
+        u64::MAX
+    };
+    let word_mod: Option<u64> = if word_bits == 32 {
+        Some(1u64 << 32)
+    } else {
+        None
+    };
+
+    match e {
+        IrExpr::Bin(BinOp::BitAnd, a, b) => {
+            if **b == IrExpr::NatLit(word_max)
+                && let Some(rw) = rewrite_mod_word_ring(a, word_bits)
+            {
+                return rw;
+            }
+            if **a == IrExpr::NatLit(word_max)
+                && let Some(rw) = rewrite_mod_word_ring(b, word_bits)
+            {
+                return rw;
+            }
+            IrExpr::Bin(
+                BinOp::BitAnd,
+                Box::new(specialize_word_wrapping_expr(a, word_bits)),
+                Box::new(specialize_word_wrapping_expr(b, word_bits)),
+            )
+        }
+        IrExpr::Bin(BinOp::Mod, a, b) => {
+            if let Some(m) = word_mod
+                && **b == IrExpr::NatLit(m)
+                && let Some(rw) = rewrite_mod_word_ring(a, word_bits)
+            {
+                return rw;
+            }
+            IrExpr::Bin(
+                BinOp::Mod,
+                Box::new(specialize_word_wrapping_expr(a, word_bits)),
+                Box::new(specialize_word_wrapping_expr(b, word_bits)),
+            )
+        }
+        IrExpr::Bin(op, a, b) => IrExpr::Bin(
+            *op,
+            Box::new(specialize_word_wrapping_expr(a, word_bits)),
+            Box::new(specialize_word_wrapping_expr(b, word_bits)),
+        ),
+        IrExpr::Field(a, f) => IrExpr::Field(
+            Box::new(specialize_word_wrapping_expr(a, word_bits)),
+            f.clone(),
+        ),
+        IrExpr::SomeVal(a) => {
+            IrExpr::SomeVal(Box::new(specialize_word_wrapping_expr(a, word_bits)))
+        }
+        IrExpr::Not(a) => IrExpr::Not(Box::new(specialize_word_wrapping_expr(a, word_bits))),
+        IrExpr::Cond(c, t, f) => IrExpr::Cond(
+            Box::new(specialize_word_wrapping_expr(c, word_bits)),
+            Box::new(specialize_word_wrapping_expr(t, word_bits)),
+            Box::new(specialize_word_wrapping_expr(f, word_bits)),
+        ),
+        IrExpr::Let(v, val, body) => IrExpr::Let(
+            v.clone(),
+            Box::new(specialize_word_wrapping_expr(val, word_bits)),
+            Box::new(specialize_word_wrapping_expr(body, word_bits)),
+        ),
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_var,
+            some_branch,
+        } => IrExpr::ElimOpt {
+            scrut: Box::new(specialize_word_wrapping_expr(scrut, word_bits)),
+            none_branch: Box::new(specialize_word_wrapping_expr(none_branch, word_bits)),
+            some_var: some_var.clone(),
+            some_branch: Box::new(specialize_word_wrapping_expr(some_branch, word_bits)),
+        },
+        IrExpr::MatchEnum {
+            enum_name,
+            scrut,
+            arms,
+        } => IrExpr::MatchEnum {
+            enum_name: enum_name.clone(),
+            scrut: Box::new(specialize_word_wrapping_expr(scrut, word_bits)),
+            arms: arms
+                .iter()
+                .map(|(v, b)| (v.clone(), specialize_word_wrapping_expr(b, word_bits)))
+                .collect(),
+        },
+        IrExpr::RecordLit {
+            rec_name,
+            base,
+            fields,
+        } => IrExpr::RecordLit {
+            rec_name: rec_name.clone(),
+            base: base
+                .as_ref()
+                .map(|b| Box::new(specialize_word_wrapping_expr(b, word_bits))),
+            fields: fields
+                .iter()
+                .map(|(k, fe)| (k.clone(), specialize_word_wrapping_expr(fe, word_bits)))
+                .collect(),
+        },
+        IrExpr::FoldRange {
+            count,
+            init,
+            acc_var,
+            idx_var,
+            step,
+        } => IrExpr::FoldRange {
+            count: Box::new(specialize_word_wrapping_expr(count, word_bits)),
+            init: Box::new(specialize_word_wrapping_expr(init, word_bits)),
+            acc_var: acc_var.clone(),
+            idx_var: idx_var.clone(),
+            step: Box::new(specialize_word_wrapping_expr(step, word_bits)),
+        },
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => IrExpr::TabulateRange {
+            count: Box::new(specialize_word_wrapping_expr(count, word_bits)),
+            idx_var: idx_var.clone(),
+            body: Box::new(specialize_word_wrapping_expr(body, word_bits)),
+        },
+        IrExpr::SliceGetOr {
+            slice_var,
+            idx,
+            default,
+        } => IrExpr::SliceGetOr {
+            slice_var: slice_var.clone(),
+            idx: Box::new(specialize_word_wrapping_expr(idx, word_bits)),
+            default: Box::new(specialize_word_wrapping_expr(default, word_bits)),
+        },
+        IrExpr::SliceGetElem { slice_var, idx } => IrExpr::SliceGetElem {
+            slice_var: slice_var.clone(),
+            idx: Box::new(specialize_word_wrapping_expr(idx, word_bits)),
+        },
+        IrExpr::Call(fnm, args) => IrExpr::Call(
+            fnm.clone(),
+            args.iter()
+                .map(|a| specialize_word_wrapping_expr(a, word_bits))
+                .collect(),
+        ),
+        IrExpr::NatLit(_)
+        | IrExpr::BoolLit(_)
+        | IrExpr::Var(_)
+        | IrExpr::NoneLit(_)
+        | IrExpr::EnumLit { .. }
+        | IrExpr::SliceLen(_) => e.clone(),
+    }
+}
+
+fn rewrite_mod_word_ring(inner: &IrExpr, word_bits: u32) -> Option<IrExpr> {
+    match inner {
+        IrExpr::Bin(BinOp::Add, x, y) => {
+            let sx = rewrite_mod_word_ring(x, word_bits)
+                .unwrap_or_else(|| specialize_word_wrapping_expr(x, word_bits));
+            let sy = rewrite_mod_word_ring(y, word_bits)
+                .unwrap_or_else(|| specialize_word_wrapping_expr(y, word_bits));
+            Some(IrExpr::Bin(BinOp::WrapAdd, Box::new(sx), Box::new(sy)))
+        }
+        IrExpr::Bin(BinOp::Mul, x, y) => {
+            let sx = rewrite_mod_word_ring(x, word_bits)
+                .unwrap_or_else(|| specialize_word_wrapping_expr(x, word_bits));
+            let sy = rewrite_mod_word_ring(y, word_bits)
+                .unwrap_or_else(|| specialize_word_wrapping_expr(y, word_bits));
+            Some(IrExpr::Bin(BinOp::WrapMul, Box::new(sx), Box::new(sy)))
+        }
+        IrExpr::Bin(BinOp::Shl, x, k) => {
+            let sx = specialize_word_wrapping_expr(x, word_bits);
+            let sk = specialize_word_wrapping_expr(k, word_bits);
+            Some(IrExpr::Bin(BinOp::WrapShl, Box::new(sx), Box::new(sk)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn lookup_param_bound(
+    param_bounds: &BTreeMap<(String, String), u64>,
+    fn_name: &str,
+    param_key: &str,
+    default_max: u64,
+) -> u64 {
+    if let Some(&v) = param_bounds.get(&(fn_name.to_string(), param_key.to_string())) {
+        v
+    } else if let Some(&v) = param_bounds.get(&("*".to_string(), param_key.to_string())) {
+        v
+    } else {
+        default_max
+    }
+}
+
 // ============================================================================
 // Target Code Generation: Safe Rust (`#![forbid(unsafe_code)]`)
 // ============================================================================
@@ -1615,7 +1903,7 @@ fn emit_rust(ir: &IrModule, word_bits: u32, proved_bounds: Option<(usize, u64)>)
         ));
     }
     out.push_str(
-        "#![forbid(unsafe_code)]\n#![allow(dead_code, non_camel_case_types, clippy::let_and_return)]\n\n",
+        "#[forbid(unsafe_code)]\n#[allow(dead_code, non_camel_case_types, unused_parens, clippy::let_and_return)]\nmod __rg_verified {\n\n",
     );
     out.push_str(&format!("pub type Word = {wty};\n\n"));
     if proved_bounds.is_some() {
@@ -1656,6 +1944,11 @@ fn emit_rust(ir: &IrModule, word_bits: u32, proved_bounds: Option<(usize, u64)>)
             out.push_str(
                 "#[inline]\nfn rg_shr(a: Word, k: Word) -> Word {\n    if k >= Word::BITS as Word { 0 } else { a >> (k as u32) }\n}\n\n",
             );
+            if ir_uses_wrap_shl(ir) {
+                out.push_str(
+                    "#[inline]\nfn rg_wshl(a: Word, k: Word) -> Word {\n    if k >= Word::BITS as Word { 0 } else { a << (k as u32) }\n}\n\n",
+                );
+            }
         }
     }
 
@@ -1686,21 +1979,64 @@ fn emit_rust(ir: &IrModule, word_bits: u32, proved_bounds: Option<(usize, u64)>)
 
     let proved_oob = proved_bounds.is_some();
     for f in &ir.fns {
-        let params_str = f
-            .params
-            .iter()
-            .map(|(n, t)| format!("{n}: {}", rust_type(t)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str("#[inline]\n");
-        out.push_str(&format!(
-            "pub fn {}({params_str}) -> {} {{\n    {}\n}}\n\n",
-            f.name,
-            rust_type(&f.ret),
-            emit_rust_expr(&f.body, proved_oob)
-        ));
+        if f.ret == IrType::SliceNat {
+            let mut p_parts: Vec<String> = f
+                .params
+                .iter()
+                .map(|(n, t)| format!("{n}: {}", rust_type(t)))
+                .collect();
+            p_parts.push("_rg_out: &mut [Word]".to_string());
+            out.push_str("#[inline]\n");
+            out.push_str(&format!(
+                "pub fn {}({}) -> Word {{\n    {}\n}}\n\n",
+                f.name,
+                p_parts.join(", "),
+                emit_rust_tabulate_body(&f.body, proved_oob)
+            ));
+        } else {
+            let params_str = f
+                .params
+                .iter()
+                .map(|(n, t)| format!("{n}: {}", rust_type(t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str("#[inline]\n");
+            out.push_str(&format!(
+                "pub fn {}({params_str}) -> {} {{\n    {}\n}}\n\n",
+                f.name,
+                rust_type(&f.ret),
+                emit_rust_expr(&f.body, proved_oob)
+            ));
+        }
     }
+    out.push_str("}\n#[allow(unused_imports)]\npub use __rg_verified::*;\n");
     out
+}
+
+fn emit_rust_tabulate_body(e: &IrExpr, proved_oob: bool) -> String {
+    match e {
+        IrExpr::Let(v, val, body) => format!(
+            "{{ let {v} = {}; {} }}",
+            emit_rust_expr(val, proved_oob),
+            emit_rust_tabulate_body(body, proved_oob)
+        ),
+        IrExpr::Cond(c, t, f) => format!(
+            "if {} {{ {} }} else {{ {} }}",
+            emit_rust_expr(c, proved_oob),
+            emit_rust_tabulate_body(t, proved_oob),
+            emit_rust_tabulate_body(f, proved_oob)
+        ),
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => format!(
+            "{{ let _rg_n: Word = {}; let _rg_lim: usize = (_rg_n as usize).min(_rg_out.len()); let mut {idx_var}: Word = 0; while ({idx_var} as usize) < _rg_lim {{ _rg_out[{idx_var} as usize] = {}; {idx_var} += 1; }} _rg_n }}",
+            emit_rust_expr(count, proved_oob),
+            emit_rust_expr(body, proved_oob)
+        ),
+        other => emit_rust_expr(other, proved_oob),
+    }
 }
 
 fn rust_type(ty: &IrType) -> String {
@@ -1733,6 +2069,15 @@ fn emit_rust_expr(e: &IrExpr, proved_oob: bool) -> String {
                 BinOp::Mul => format!("rg_mul({la}, {lb})"),
                 BinOp::Div => format!("rg_div({la}, {lb})"),
                 BinOp::Mod => format!("rg_mod({la}, {lb})"),
+                BinOp::WrapAdd => format!("({la}).wrapping_add({lb})"),
+                BinOp::WrapMul => format!("({la}).wrapping_mul({lb})"),
+                BinOp::WrapShl => {
+                    if proved_oob {
+                        format!("(({la}) << (({lb}) as u32))")
+                    } else {
+                        format!("rg_wshl({la}, {lb})")
+                    }
+                }
                 BinOp::BitAnd => format!("(({la}) & ({lb}))"),
                 BinOp::BitOr => format!("(({la}) | ({lb}))"),
                 BinOp::BitXor => format!("(({la}) ^ ({lb}))"),
@@ -1811,6 +2156,7 @@ fn emit_rust_expr(e: &IrExpr, proved_oob: bool) -> String {
             emit_rust_expr(init, proved_oob),
             emit_rust_expr(step, proved_oob)
         ),
+        IrExpr::TabulateRange { .. } => "0 as Word".to_string(),
         IrExpr::SliceLen(s) => format!("({s}.len() as Word)"),
         IrExpr::SliceGetOr {
             slice_var,
@@ -1846,7 +2192,7 @@ fn emit_rust_expr(e: &IrExpr, proved_oob: bool) -> String {
 // Target Code Generation: C11 / C++17 & Dual Host+GPU Apple Metal (`.metal`)
 // ============================================================================
 
-fn collect_option_inner_types(ir: &IrModule) -> Vec<IrType> {
+pub(crate) fn collect_option_inner_types(ir: &IrModule) -> Vec<IrType> {
     let mut out = Vec::new();
     let rec_map: BTreeMap<String, IrRecord> = ir
         .records
@@ -1946,6 +2292,16 @@ fn collect_expr_option_types(
             next.insert(idx_var.clone(), IrType::Nat);
             collect_expr_option_types(step, rec_map, fn_ret_map, &next, push_unique);
         }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            collect_expr_option_types(count, rec_map, fn_ret_map, var_tys, push_unique);
+            let mut next = var_tys.clone();
+            next.insert(idx_var.clone(), IrType::Nat);
+            collect_expr_option_types(body, rec_map, fn_ret_map, &next, push_unique);
+        }
         IrExpr::MatchEnum { scrut, arms, .. } => {
             collect_expr_option_types(scrut, rec_map, fn_ret_map, var_tys, push_unique);
             for (_, arm_e) in arms {
@@ -1973,7 +2329,7 @@ fn collect_expr_option_types(
     }
 }
 
-fn c_opt_struct_name(inner: &IrType) -> String {
+pub(crate) fn c_opt_struct_name(inner: &IrType) -> String {
     match inner {
         IrType::Nat | IrType::SliceNat => "rg_opt_word_t".to_string(),
         IrType::Bool => "rg_opt_bool_t".to_string(),
@@ -1983,7 +2339,7 @@ fn c_opt_struct_name(inner: &IrType) -> String {
     }
 }
 
-fn c_type_name(ty: &IrType) -> String {
+pub(crate) fn c_type_name(ty: &IrType) -> String {
     match ty {
         IrType::Nat => "rg_word_t".to_string(),
         IrType::Bool => "bool".to_string(),
@@ -1994,7 +2350,7 @@ fn c_type_name(ty: &IrType) -> String {
     }
 }
 
-fn emit_c_or_metal(
+pub(crate) fn emit_c_or_metal(
     ir: &IrModule,
     word_bits: u32,
     is_metal: bool,
@@ -2023,7 +2379,9 @@ fn emit_c_or_metal(
     };
 
     let has_slices = ir_uses_slices(ir);
+    let has_out_slices = ir_uses_out_slices(ir);
     let has_shifts = ir_uses_shifts(ir);
+    let has_wrap_shl = ir_uses_wrap_shl(ir);
 
     if is_metal {
         out.push_str("#ifdef __METAL_VERSION__\n");
@@ -2033,6 +2391,9 @@ fn emit_c_or_metal(
         out.push_str("#define RG_INLINE static inline\n");
         if has_slices {
             out.push_str("#define RG_SLICE_PTR device const rg_word_t *\n");
+        }
+        if has_out_slices {
+            out.push_str("#define RG_OUT_SLICE_PTR device rg_word_t *\n");
         }
         out.push_str("RG_INLINE rg_word_t rg_add(rg_word_t a, rg_word_t b) { return a + b; }\n");
         out.push_str("RG_INLINE rg_word_t rg_mul(rg_word_t a, rg_word_t b) { return a * b; }\n");
@@ -2061,6 +2422,9 @@ fn emit_c_or_metal(
         if has_slices {
             out.push_str("#define RG_SLICE_PTR const rg_word_t *\n");
         }
+        if has_out_slices {
+            out.push_str("#define RG_OUT_SLICE_PTR rg_word_t *\n");
+        }
         out.push_str("RG_INLINE rg_word_t rg_add(rg_word_t a, rg_word_t b) { return a + b; }\n");
         out.push_str("RG_INLINE rg_word_t rg_mul(rg_word_t a, rg_word_t b) { return a * b; }\n");
         if has_shifts {
@@ -2078,6 +2442,9 @@ fn emit_c_or_metal(
         out.push_str("#define RG_INLINE static inline\n");
         if has_slices {
             out.push_str("#define RG_SLICE_PTR const rg_word_t *\n");
+        }
+        if has_out_slices {
+            out.push_str("#define RG_OUT_SLICE_PTR rg_word_t *\n");
         }
         out.push_str(
             "RG_INLINE rg_word_t rg_add(rg_word_t a, rg_word_t b) { rg_word_t r = 0; if (__builtin_add_overflow(a, b, &r)) { abort(); } return r; }\n",
@@ -2106,6 +2473,11 @@ fn emit_c_or_metal(
     out.push_str(
         "RG_INLINE rg_word_t rg_mod(rg_word_t a, rg_word_t b) { return b == (rg_word_t)0 ? a : (a % b); }\n\n",
     );
+    if has_wrap_shl && proved_bounds.is_none() {
+        out.push_str(&format!(
+            "RG_INLINE rg_word_t rg_wshl(rg_word_t a, rg_word_t k) {{ return k >= (rg_word_t){word_bits}UL ? (rg_word_t)0 : (rg_word_t)(a << k); }}\n\n"
+        ));
+    }
 
     for en in &ir.enums {
         out.push_str(&format!("typedef enum {} {{\n", en.name));
@@ -2174,58 +2546,96 @@ fn emit_c_or_metal(
 
     let proved_oob = proved_bounds.is_some();
     for f in &ir.fns {
-        let params_str = if f.params.is_empty() {
-            "void".to_string()
-        } else {
-            f.params
+        if f.ret == IrType::SliceNat {
+            let mut p_parts: Vec<String> = f
+                .params
                 .iter()
                 .map(|(n, t)| match t {
                     IrType::SliceNat => format!("RG_SLICE_PTR {n}, rg_word_t {n}_len"),
                     _ => format!("{} {n}", c_type_name(t)),
                 })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut stmts = Vec::new();
-        let mut tmp_id = 0usize;
-        let var_tys: BTreeMap<String, IrType> = f.params.iter().cloned().collect();
-        let res_expr = emit_c_expr(
-            &f.body,
-            Some(&f.ret),
-            &rec_map,
-            &fn_ret_map,
-            &var_tys,
-            proved_oob,
-            &mut stmts,
-            &mut tmp_id,
-        );
-        out.push_str(&format!(
-            "RG_INLINE {} {}({params_str}) {{\n",
-            c_type_name(&f.ret),
-            f.name
-        ));
-        for s in stmts {
-            out.push_str(&format!("    {s}\n"));
+                .collect();
+            p_parts.push("RG_OUT_SLICE_PTR _rg_out".to_string());
+            p_parts.push("rg_word_t _rg_out_cap".to_string());
+            let mut stmts = Vec::new();
+            let mut tmp_id = 0usize;
+            let var_tys: BTreeMap<String, IrType> = f.params.iter().cloned().collect();
+            let res_expr = emit_c_tabulate_body(
+                &f.body,
+                &rec_map,
+                &fn_ret_map,
+                &var_tys,
+                proved_oob,
+                false,
+                &mut stmts,
+                &mut tmp_id,
+            );
+            out.push_str(&format!(
+                "RG_INLINE rg_word_t {}({}) {{\n",
+                f.name,
+                p_parts.join(", ")
+            ));
+            for s in stmts {
+                out.push_str(&format!("    {s}\n"));
+            }
+            out.push_str(&format!("    return {res_expr};\n}}\n\n"));
+        } else {
+            let params_str = if f.params.is_empty() {
+                "void".to_string()
+            } else {
+                f.params
+                    .iter()
+                    .map(|(n, t)| match t {
+                        IrType::SliceNat => format!("RG_SLICE_PTR {n}, rg_word_t {n}_len"),
+                        _ => format!("{} {n}", c_type_name(t)),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut stmts = Vec::new();
+            let mut tmp_id = 0usize;
+            let var_tys: BTreeMap<String, IrType> = f.params.iter().cloned().collect();
+            let res_expr = emit_c_expr(
+                &f.body,
+                Some(&f.ret),
+                &rec_map,
+                &fn_ret_map,
+                &var_tys,
+                proved_oob,
+                &mut stmts,
+                &mut tmp_id,
+            );
+            out.push_str(&format!(
+                "RG_INLINE {} {}({params_str}) {{\n",
+                c_type_name(&f.ret),
+                f.name
+            ));
+            for s in stmts {
+                out.push_str(&format!("    {s}\n"));
+            }
+            out.push_str(&format!("    return {res_expr};\n}}\n\n"));
         }
-        out.push_str(&format!("    return {res_expr};\n}}\n\n"));
     }
 
-    // Emit standalone Apple Metal `kernel void <fn>_kernel(...)` compute entrypoints for slice-taking functions
-    if is_metal && has_slices {
-        let slice_fns: Vec<&IrFn> = ir
+    // Emit standalone Apple Metal `kernel void <fn>_kernel(...)` compute entrypoints:
+    //   - `f.ret == IrType::SliceNat`: TRUE multi-thread data-parallel GPU compute shader across `_rg_gid`!
+    //   - Scalar-returning slice functions: single-thread reduction kernel.
+    if is_metal && (has_slices || has_out_slices) {
+        let kernel_fns: Vec<&IrFn> = ir
             .fns
             .iter()
             .filter(|f| {
-                f.params.iter().any(|(_, t)| *t == IrType::SliceNat)
-                    && matches!(
-                        f.ret,
-                        IrType::Nat | IrType::Bool | IrType::Record(_) | IrType::Enum(_)
-                    )
+                f.ret == IrType::SliceNat
+                    || (f.params.iter().any(|(_, t)| *t == IrType::SliceNat)
+                        && matches!(
+                            f.ret,
+                            IrType::Nat | IrType::Bool | IrType::Record(_) | IrType::Enum(_)
+                        ))
             })
             .collect();
-        if !slice_fns.is_empty() {
+        if !kernel_fns.is_empty() {
             out.push_str("#ifdef __METAL_VERSION__\n");
-            for f in slice_fns {
+            for f in kernel_fns {
                 let mut kparams = Vec::new();
                 let mut call_args = Vec::new();
                 let mut buf_idx = 0usize;
@@ -2245,24 +2655,55 @@ fn emit_c_or_metal(
                         call_args.push(n.clone());
                     }
                 }
-                let out_cty = if f.ret == IrType::Bool {
-                    "rg_word_t".to_string()
+                if f.ret == IrType::SliceNat {
+                    kparams.push(format!("device rg_word_t *_rg_out [[buffer({buf_idx})]]"));
+                    buf_idx += 1;
+                    kparams.push(format!(
+                        "constant rg_word_t &_rg_out_cap [[buffer({buf_idx})]]"
+                    ));
+                    kparams.push("uint _rg_gid [[thread_position_in_grid]]".to_string());
+                    let mut kstmts = Vec::new();
+                    let mut ktmp = 0usize;
+                    let var_tys: BTreeMap<String, IrType> = f.params.iter().cloned().collect();
+                    let _ = emit_c_tabulate_body(
+                        &f.body,
+                        &rec_map,
+                        &fn_ret_map,
+                        &var_tys,
+                        proved_oob,
+                        true,
+                        &mut kstmts,
+                        &mut ktmp,
+                    );
+                    out.push_str(&format!(
+                        "kernel void {}_kernel(\n    {}\n) {{\n    if ((rg_word_t)_rg_gid >= _rg_out_cap) return;\n",
+                        f.name,
+                        kparams.join(",\n    ")
+                    ));
+                    for s in kstmts {
+                        out.push_str(&format!("    {s}\n"));
+                    }
+                    out.push_str("}\n\n");
                 } else {
-                    c_type_name(&f.ret)
-                };
-                kparams.push(format!("device {out_cty} *_rg_out [[buffer({buf_idx})]]"));
-                kparams.push("uint _rg_gid [[thread_position_in_grid]]".to_string());
-                let call_str = format!("{}({})", f.name, call_args.join(", "));
-                let store_rhs = if f.ret == IrType::Bool {
-                    format!("({call_str}) ? (rg_word_t)1 : (rg_word_t)0")
-                } else {
-                    call_str
-                };
-                out.push_str(&format!(
-                    "kernel void {}_kernel(\n    {}\n) {{\n    if (_rg_gid > 0) return;\n    _rg_out[0] = {store_rhs};\n}}\n\n",
-                    f.name,
-                    kparams.join(",\n    ")
-                ));
+                    let out_cty = if f.ret == IrType::Bool {
+                        "rg_word_t".to_string()
+                    } else {
+                        c_type_name(&f.ret)
+                    };
+                    kparams.push(format!("device {out_cty} *_rg_out [[buffer({buf_idx})]]"));
+                    kparams.push("uint _rg_gid [[thread_position_in_grid]]".to_string());
+                    let call_str = format!("{}({})", f.name, call_args.join(", "));
+                    let store_rhs = if f.ret == IrType::Bool {
+                        format!("({call_str}) ? (rg_word_t)1 : (rg_word_t)0")
+                    } else {
+                        call_str
+                    };
+                    out.push_str(&format!(
+                        "kernel void {}_kernel(\n    {}\n) {{\n    if (_rg_gid > 0) return;\n    _rg_out[0] = {store_rhs};\n}}\n\n",
+                        f.name,
+                        kparams.join(",\n    ")
+                    ));
+                }
             }
             out.push_str("#endif\n");
         }
@@ -2331,6 +2772,9 @@ fn infer_c_expr_type(
             | BinOp::Mul
             | BinOp::Div
             | BinOp::Mod
+            | BinOp::WrapAdd
+            | BinOp::WrapMul
+            | BinOp::WrapShl
             | BinOp::BitAnd
             | BinOp::BitOr
             | BinOp::BitXor
@@ -2362,7 +2806,174 @@ fn infer_c_expr_type(
             }
         }
         IrExpr::FoldRange { init, .. } => infer_c_expr_type(init, rec_map, fn_ret_map, var_tys),
+        IrExpr::TabulateRange { .. } => IrType::SliceNat,
         IrExpr::Call(fname, _) => fn_ret_map.get(fname).cloned().unwrap_or(IrType::Nat),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_c_tabulate_body(
+    e: &IrExpr,
+    rec_map: &BTreeMap<String, IrRecord>,
+    fn_ret_map: &BTreeMap<String, IrType>,
+    var_tys: &BTreeMap<String, IrType>,
+    proved_oob: bool,
+    is_metal_grid: bool,
+    stmts: &mut Vec<String>,
+    tmp_id: &mut usize,
+) -> String {
+    match e {
+        IrExpr::Let(v, val, body) => {
+            let vty = infer_c_expr_type(val, rec_map, fn_ret_map, var_tys);
+            let ve = emit_c_expr(
+                val,
+                Some(&vty),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                proved_oob,
+                stmts,
+                tmp_id,
+            );
+            let c_var = format!("_let_{v}_{}", *tmp_id);
+            *tmp_id += 1;
+            stmts.push(format!("{} {c_var} = {ve};", c_type_name(&vty)));
+            let mut inner_tys = var_tys.clone();
+            inner_tys.insert(c_var.clone(), vty);
+            let renamed_body = rename_var_in_expr(body, v, &c_var);
+            emit_c_tabulate_body(
+                &renamed_body,
+                rec_map,
+                fn_ret_map,
+                &inner_tys,
+                proved_oob,
+                is_metal_grid,
+                stmts,
+                tmp_id,
+            )
+        }
+        IrExpr::Cond(c, t, f) => {
+            let ce = emit_c_expr(
+                c,
+                Some(&IrType::Bool),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                proved_oob,
+                stmts,
+                tmp_id,
+            );
+            let res_tmp = fresh_tmp(tmp_id);
+            if !is_metal_grid {
+                stmts.push(format!("rg_word_t {res_tmp};"));
+            }
+            let mut t_stmts = Vec::new();
+            let te = emit_c_tabulate_body(
+                t,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                proved_oob,
+                is_metal_grid,
+                &mut t_stmts,
+                tmp_id,
+            );
+            let mut f_stmts = Vec::new();
+            let fe = emit_c_tabulate_body(
+                f,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                proved_oob,
+                is_metal_grid,
+                &mut f_stmts,
+                tmp_id,
+            );
+            let ce_clean = strip_wrapping_parens(&ce);
+            stmts.push(format!("if ({ce_clean}) {{"));
+            for s in t_stmts {
+                stmts.push(format!("    {s}"));
+            }
+            if !is_metal_grid {
+                stmts.push(format!("    {res_tmp} = {te};"));
+            }
+            stmts.push("} else {".to_string());
+            for s in f_stmts {
+                stmts.push(format!("    {s}"));
+            }
+            if !is_metal_grid {
+                stmts.push(format!("    {res_tmp} = {fe};"));
+            }
+            stmts.push("}".to_string());
+            res_tmp
+        }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            let ne = emit_c_expr(
+                count,
+                Some(&IrType::Nat),
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                proved_oob,
+                stmts,
+                tmp_id,
+            );
+            let n_tmp = fresh_tmp(tmp_id);
+            let lim_tmp = fresh_tmp(tmp_id);
+            let idx_c = format!("_idx_{idx_var}_{}", *tmp_id);
+            *tmp_id += 1;
+            stmts.push(format!("rg_word_t {n_tmp} = {ne};"));
+            stmts.push(format!(
+                "rg_word_t {lim_tmp} = {n_tmp} < _rg_out_cap ? {n_tmp} : _rg_out_cap;"
+            ));
+            let mut loop_tys = var_tys.clone();
+            loop_tys.insert(idx_c.clone(), IrType::Nat);
+            let elem_renamed = rename_var_in_expr(body, idx_var, &idx_c);
+            let mut elem_stmts = Vec::new();
+            let elem_e = emit_c_expr(
+                &elem_renamed,
+                Some(&IrType::Nat),
+                rec_map,
+                fn_ret_map,
+                &loop_tys,
+                proved_oob,
+                &mut elem_stmts,
+                tmp_id,
+            );
+            if is_metal_grid {
+                stmts.push(format!("rg_word_t {idx_c} = (rg_word_t)_rg_gid;"));
+                stmts.push(format!("if ({idx_c} < {lim_tmp}) {{"));
+                for s in elem_stmts {
+                    stmts.push(format!("    {s}"));
+                }
+                stmts.push(format!("    _rg_out[{idx_c}] = {elem_e};"));
+                stmts.push("}".to_string());
+            } else {
+                stmts.push(format!(
+                    "for (rg_word_t {idx_c} = (rg_word_t)0UL; {idx_c} < {lim_tmp}; {idx_c}++) {{"
+                ));
+                for s in elem_stmts {
+                    stmts.push(format!("    {s}"));
+                }
+                stmts.push(format!("    _rg_out[{idx_c}] = {elem_e};"));
+                stmts.push("}".to_string());
+            }
+            n_tmp
+        }
+        other => emit_c_expr(
+            other,
+            Some(&IrType::Nat),
+            rec_map,
+            fn_ret_map,
+            var_tys,
+            proved_oob,
+            stmts,
+            tmp_id,
+        ),
     }
 }
 
@@ -2441,6 +3052,15 @@ fn emit_c_expr(
                 BinOp::Mul => format!("rg_mul({la}, {lb})"),
                 BinOp::Div => format!("rg_div({la}, {lb})"),
                 BinOp::Mod => format!("rg_mod({la}, {lb})"),
+                BinOp::WrapAdd => format!("((rg_word_t)(({la}) + ({lb})))"),
+                BinOp::WrapMul => format!("((rg_word_t)(({la}) * ({lb})))"),
+                BinOp::WrapShl => {
+                    if proved_oob {
+                        format!("((rg_word_t)(({la}) << ({lb})))")
+                    } else {
+                        format!("rg_wshl({la}, {lb})")
+                    }
+                }
                 BinOp::BitAnd => format!("(({la}) & ({lb}))"),
                 BinOp::BitOr => format!("(({la}) | ({lb}))"),
                 BinOp::BitXor => format!("(({la}) ^ ({lb}))"),
@@ -2773,6 +3393,7 @@ fn emit_c_expr(
             stmts.push("}".to_string());
             acc_c
         }
+        IrExpr::TabulateRange { .. } => "((rg_word_t)0UL)".to_string(),
         IrExpr::SliceLen(s) => format!("{s}_len"),
         IrExpr::SliceGetOr {
             slice_var,
@@ -2975,6 +3596,23 @@ fn rename_var_in_expr(e: &IrExpr, from: &str, to: &str) -> IrExpr {
                 step: Box::new(nstep),
             }
         }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            let ncount = rename_var_in_expr(count, from, to);
+            let nbody = if idx_var == from {
+                (**body).clone()
+            } else {
+                rename_var_in_expr(body, from, to)
+            };
+            IrExpr::TabulateRange {
+                count: Box::new(ncount),
+                idx_var: idx_var.clone(),
+                body: Box::new(nbody),
+            }
+        }
         IrExpr::Call(fnm, args) => IrExpr::Call(
             fnm.clone(),
             args.iter()
@@ -3015,6 +3653,30 @@ impl Xorshift64 {
     }
 }
 
+#[derive(Debug, Clone)]
+enum MetalArgBind {
+    Slice { off: usize, len: usize },
+    Scalar { c_ty: String, expr: String },
+}
+
+#[derive(Debug, Clone)]
+struct MetalGridJob {
+    vec_idx: usize,
+    fn_name: String,
+    host_len_call: String,
+    binds: Vec<MetalArgBind>,
+}
+
+struct SampledArg {
+    antt: String,
+    rust: String,
+    c: String,
+    metal: String,
+    py: String,
+    metal_bind: MetalArgBind,
+    host_c: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_extract_fuzz_oracle(
     tools: &ToolPaths,
@@ -3025,8 +3687,10 @@ fn run_extract_fuzz_oracle(
     target: ExtractTarget,
     word_bits: u32,
     emitted_code: &str,
+    py_c_shim: Option<&str>,
     fuzz_count: usize,
     max_input: u64,
+    param_bounds: &BTreeMap<(String, String), u64>,
 ) -> Result<(), String> {
     let rec_map: BTreeMap<String, IrRecord> = ir
         .records
@@ -3053,60 +3717,120 @@ fn run_extract_fuzz_oracle(
         return Ok(());
     }
 
-    // Generate deterministic test cases and render every call to a canonical `ℕ` fingerprint via AnTT & Native/GPU!
+    // Generate deterministic test cases and render every call to a canonical `ℕ` fingerprint via AnTT & Native/GPU/Python!
     let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
     let mut antt_exprs: Vec<String> = Vec::new();
     let mut case_labels: Vec<String> = Vec::new();
     let mut rust_prints: Vec<String> = Vec::new();
     let mut c_prints: Vec<String> = Vec::new();
+    let mut py_prints: Vec<String> = Vec::new();
     let mut metal_gpu_calls: Vec<String> = Vec::new();
+    let mut metal_grid_jobs: Vec<MetalGridJob> = Vec::new();
     let mut metal_pool: Vec<u64> = vec![0];
 
     for f in &fuzzable {
         let antt_fn = f.name.clone();
-        // Keep `antt nf` structural recursion fast when fuzzing bounded loops under large `--max-input`
-        let fn_fuzz_cap = if expr_uses_fold_range(&f.body) {
-            max_input.min(96)
-        } else {
-            max_input
-        };
+        let has_dyn_loop = expr_has_dynamic_loop_count(&f.body);
         for case_i in 0..fuzz_count {
             let mut antt_args = Vec::new();
             let mut rust_args = Vec::new();
             let mut c_args = Vec::new();
+            let mut py_args = Vec::new();
             let mut metal_args = Vec::new();
-            for (_, pty) in &f.params {
-                let (aa, ra, ca, ma) = sample_arg(
+            let mut metal_binds = Vec::new();
+            let mut host_c_args = Vec::new();
+            for (pname, pty) in &f.params {
+                let p_max = lookup_param_bound(param_bounds, &f.name, pname, max_input);
+                let eff_max = if *pty == IrType::Nat && has_dyn_loop {
+                    p_max.min(96)
+                } else {
+                    p_max
+                };
+                let slice_len_max = if *pty == IrType::SliceNat {
+                    lookup_param_bound(param_bounds, &f.name, &format!("{pname}.len"), max_input)
+                } else {
+                    eff_max
+                };
+                let sa = sample_arg(
                     pty,
+                    &f.name,
+                    pname,
                     case_i,
-                    fn_fuzz_cap,
+                    eff_max,
+                    slice_len_max,
+                    param_bounds,
                     &mut rng,
                     &rec_map,
                     &enum_map,
                     &mut metal_pool,
                 );
-                antt_args.push(aa);
-                rust_args.push(ra);
-                c_args.push(ca);
-                metal_args.push(ma);
+                antt_args.push(sa.antt);
+                rust_args.push(sa.rust);
+                c_args.push(sa.c);
+                py_args.push(sa.py);
+                metal_args.push(sa.metal);
+                metal_binds.push(sa.metal_bind);
+                host_c_args.push(sa.host_c);
             }
             let antt_call = if antt_args.is_empty() {
                 antt_fn.clone()
             } else {
                 format!("({antt_fn} {})", antt_args.join(" "))
             };
+            let vec_idx = case_labels.len();
             case_labels.push(format!("{antt_fn} {}", antt_args.join(" ")));
             antt_exprs.push(wrap_antt_to_nat(&antt_call, &f.ret, &rec_map, &enum_map));
-            rust_prints.push(wrap_rust_to_print(
-                &format!("{}({})", f.name, rust_args.join(", ")),
+            py_prints.push(crate::python_target::wrap_py_to_print(
+                &format!("_m.{}({})", f.name, py_args.join(", ")),
                 &f.ret,
                 &rec_map,
                 &enum_map,
             ));
-            let c_call = format!("{}({})", f.name, c_args.join(", "));
-            c_prints.push(wrap_c_to_print(&c_call, &f.ret, &rec_map));
-            let m_call = format!("{}({})", f.name, metal_args.join(", "));
-            metal_gpu_calls.push(wrap_metal_to_word(&m_call, &f.ret, &rec_map));
+            if f.ret == IrType::SliceNat {
+                let r_call = if rust_args.is_empty() {
+                    format!("{}(&mut _obuf)", f.name)
+                } else {
+                    format!("{}({}, &mut _obuf)", f.name, rust_args.join(", "))
+                };
+                rust_prints.push(format!(
+                    "{{ let mut _obuf = [0 as Word; 256]; let _n = ({r_call}) as usize; let mut _h: u64 = 17; let mut _j: usize = 0; let _lim = _n.min(_obuf.len()); while _j < _lim {{ _h = (_h * 1_000_003 + ((_obuf[_j] as u64) % 2_147_483_647) + 1) % 2_147_483_647; _j += 1; }} println!(\"{{}}\", _h); }}"
+                ));
+                let c_call = if c_args.is_empty() {
+                    format!("{}(_obuf, (rg_word_t)256UL)", f.name)
+                } else {
+                    format!("{}({}, _obuf, (rg_word_t)256UL)", f.name, c_args.join(", "))
+                };
+                c_prints.push(format!(
+                    "{{ rg_word_t _obuf[256]; rg_word_t _n = {c_call}; uint64_t _h = 17ULL; rg_word_t _lim = _n < (rg_word_t)256UL ? _n : (rg_word_t)256UL; for (rg_word_t _j = 0; _j < _lim; _j++) {{ _h = (_h * 1000003ULL + ((uint64_t)_obuf[_j] % 2147483647ULL) + 1ULL) % 2147483647ULL; }} printf(\"%llu\\n\", (unsigned long long)_h); }}"
+                ));
+                metal_gpu_calls.push("0UL".to_string());
+                let host_len_call = if host_c_args.is_empty() {
+                    format!("{}(_gscratch, (rg_word_t)0UL)", f.name)
+                } else {
+                    format!(
+                        "{}({}, _gscratch, (rg_word_t)0UL)",
+                        f.name,
+                        host_c_args.join(", ")
+                    )
+                };
+                metal_grid_jobs.push(MetalGridJob {
+                    vec_idx,
+                    fn_name: f.name.clone(),
+                    host_len_call,
+                    binds: metal_binds,
+                });
+            } else {
+                rust_prints.push(wrap_rust_to_print(
+                    &format!("{}({})", f.name, rust_args.join(", ")),
+                    &f.ret,
+                    &rec_map,
+                    &enum_map,
+                ));
+                let c_call = format!("{}({})", f.name, c_args.join(", "));
+                c_prints.push(wrap_c_to_print(&c_call, &f.ret, &rec_map));
+                let m_call = format!("{}({})", f.name, metal_args.join(", "));
+                metal_gpu_calls.push(wrap_metal_to_word(&m_call, &f.ret, &rec_map));
+            }
         }
     }
 
@@ -3114,6 +3838,9 @@ fn run_extract_fuzz_oracle(
     let mut unfold_names: Vec<String> = ir.fns.iter().map(|f| f.name.clone()).collect();
     if ir_has_defined_fold_range(ir) && ir_uses_fold_range(ir) {
         unfold_names.push("fold_range".to_string());
+    }
+    if ir_has_defined_tabulate_range(ir) && ir_uses_tabulate_range(ir) {
+        unfold_names.push("tabulate_range".to_string());
     }
     unfold_names.sort();
     unfold_names.dedup();
@@ -3157,11 +3884,22 @@ fn run_extract_fuzz_oracle(
     }
     impl_imports.sort();
     impl_imports.dedup();
+    let uses_out_list = ir_uses_out_slices(ir);
+    let mut batch_unfolds = unfold_names.clone();
+    let (nat_mod_imp, hash_helper_decl) = if uses_out_list {
+        batch_unfolds.push("rg_hash_list".to_string());
+        (
+            ", ◌%◌",
+            "\nunfoldable rg_hash_list : ℕ → List ℕ → ℕ\nrg_hash_list h [] = h\nrg_hash_list h (x ∷ xs) = rg_hash_list ((h * 1000003 + (x % 2147483647) + 1) % 2147483647) xs\n",
+        )
+    } else {
+        ("", "")
+    };
     let batch_antt = format!(
-        "from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌\nfrom std.Bool use Bool, cond, false, true\nfrom std.List use List, [], ◌∷◌\nfrom std.Option use Option, none, some\n{spec_use_line}from {} use {}\n\nunfoldable pub rg_extract_fuzz_batch : List ℕ\nunfolding {}\nrg_extract_fuzz_batch = [ {} ]\n",
+        "from Prim.Native.Nat use ℕ{nat_mod_imp}, ◌*◌, ◌+◌\nfrom std.Bool use Bool, cond, false, true\nfrom std.List use List, [], ◌∷◌\nfrom std.Option use Option, none, some\n{spec_use_line}from {} use {}\n{hash_helper_decl}\nunfoldable pub rg_extract_fuzz_batch : List ℕ\nunfolding {}\nrg_extract_fuzz_batch = [ {} ]\n",
         ir.impl_mod,
         impl_imports.join(", "),
-        unfold_names.join(" "),
+        batch_unfolds.join(" "),
         antt_exprs.join(", ")
     );
     fs::write(proj_sandbox.join("src/GateExtractFuzz.antt"), batch_antt)
@@ -3200,7 +3938,7 @@ fn run_extract_fuzz_oracle(
         ));
     }
 
-    // 2. Compile & execute the extracted target code (`rust`, `c`, or `metal` on Apple M4 GPU!)
+    // 2. Compile & execute the extracted target code (`rust`, `c`, `metal` on Apple M4 GPU, or `python`!)
     let got_lines = match target {
         ExtractTarget::Rust => run_rust_fuzz_binary(sandbox, emitted_code, &rust_prints)?,
         ExtractTarget::C => run_c_fuzz_binary(sandbox, emitted_code, &c_prints)?,
@@ -3209,8 +3947,15 @@ fn run_extract_fuzz_oracle(
             emitted_code,
             word_bits,
             &metal_gpu_calls,
+            &metal_grid_jobs,
             &metal_pool,
             &c_prints,
+        )?,
+        ExtractTarget::Python => crate::python_target::run_python_fuzz_script(
+            sandbox,
+            emitted_code,
+            py_c_shim.unwrap_or(""),
+            &py_prints,
         )?,
     };
 
@@ -3258,39 +4003,90 @@ fn is_fuzzable_param(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample_arg(
     ty: &IrType,
+    fn_name: &str,
+    param_prefix: &str,
     case_i: usize,
     max_input: u64,
+    slice_len_max: u64,
+    param_bounds: &BTreeMap<(String, String), u64>,
     rng: &mut Xorshift64,
     rec_map: &BTreeMap<String, IrRecord>,
     enum_map: &BTreeMap<String, IrEnum>,
     metal_pool: &mut Vec<u64>,
-) -> (String, String, String, String) {
+) -> SampledArg {
     match ty {
         IrType::Nat => {
             let v = rng.gen_word(case_i, max_input);
+            let vs = v.to_string();
             let cv = format!("((rg_word_t){v}UL)");
-            (v.to_string(), format!("{v} as Word"), cv.clone(), cv)
+            let py = crate::python_target::format_py_sample_arg(ty, &vs, None, None, None);
+            SampledArg {
+                antt: vs,
+                rust: format!("{v} as Word"),
+                c: cv.clone(),
+                metal: cv.clone(),
+                py,
+                metal_bind: MetalArgBind::Scalar {
+                    c_ty: "rg_word_t".to_string(),
+                    expr: cv.clone(),
+                },
+                host_c: cv,
+            }
         }
         IrType::Bool => {
             let b = (rng.next_u64() & 1) == 1;
             let bs = b.to_string();
-            (bs.clone(), bs.clone(), bs.clone(), bs)
+            let py = crate::python_target::format_py_sample_arg(ty, &bs, None, None, None);
+            SampledArg {
+                antt: bs.clone(),
+                rust: bs.clone(),
+                c: bs.clone(),
+                metal: bs.clone(),
+                py,
+                metal_bind: MetalArgBind::Scalar {
+                    c_ty: "bool".to_string(),
+                    expr: bs.clone(),
+                },
+                host_c: bs,
+            }
         }
         IrType::Enum(ename) => {
             let en = &enum_map[ename];
             let vidx = (rng.next_u64() as usize).wrapping_add(case_i) % en.variants.len();
             let vname = &en.variants[vidx];
             let cv = format!("{ename}_{vname}");
-            (vname.clone(), format!("{ename}::{vname}"), cv.clone(), cv)
+            let py = crate::python_target::format_py_sample_arg(
+                ty,
+                "",
+                None,
+                None,
+                Some((ename, vname)),
+            );
+            SampledArg {
+                antt: vname.clone(),
+                rust: format!("{ename}::{vname}"),
+                c: cv.clone(),
+                metal: cv.clone(),
+                py,
+                metal_bind: MetalArgBind::Scalar {
+                    c_ty: ename.clone(),
+                    expr: cv.clone(),
+                },
+                host_c: cv,
+            }
         }
         IrType::SliceNat => {
-            let len_cap = (max_input as usize).min(16);
+            let len_cap = (slice_len_max as usize).min(16);
             let raw_len = match case_i {
                 0 => 0,
                 1 => 1,
-                k if k % 11 == 10 => 16,
+                2 => 16,
+                3 => 8,
+                k if k % 3 == 0 => 16,
+                k if k % 3 == 1 => 8 + (k % 9),
                 k => (k % 8) + 1,
             };
             let len = raw_len.min(len_cap);
@@ -3326,44 +4122,85 @@ fn sample_arg(
                     .join(", ");
                 format!("((const rg_word_t[]){{ {elems} }}), ((rg_word_t){len}UL)")
             };
-            let metal_s = if vals.is_empty() {
-                "(&in_pool[0]), ((rg_word_t)0UL)".to_string()
+            let (off, metal_s) = if vals.is_empty() {
+                (0usize, "(&in_pool[0]), ((rg_word_t)0UL)".to_string())
             } else {
                 let off = metal_pool.len();
                 metal_pool.extend_from_slice(&vals);
-                format!("(&in_pool[{off}]), ((rg_word_t){len}UL)")
+                (off, format!("(&in_pool[{off}]), ((rg_word_t){len}UL)"))
             };
-            (antt_s, rust_s, c_s, metal_s)
+            let host_pool_s = format!("(&kInPool[{off}]), ((rg_word_t){len}UL)");
+            let py = crate::python_target::format_py_sample_arg(ty, "", None, Some(&vals), None);
+            SampledArg {
+                antt: antt_s,
+                rust: rust_s,
+                c: c_s,
+                metal: metal_s,
+                py,
+                metal_bind: MetalArgBind::Slice { off, len },
+                host_c: host_pool_s,
+            }
         }
         IrType::Record(rname) => {
             let rec = &rec_map[rname];
             // Keep Q4Quad nibbles `< 16` so packed tests hit valid & edge nibbles cleanly
-            let field_cap = if rname.contains("Q4") { 15 } else { max_input };
+            let base_cap = if rname.contains("Q4") { 15 } else { max_input };
             let mut af = Vec::new();
             let mut rf = Vec::new();
             let mut cf = Vec::new();
             let mut mf = Vec::new();
+            let mut pf = Vec::new();
             for (fnm, fty) in &rec.fields {
-                let (a, r, c, m) =
-                    sample_arg(fty, case_i, field_cap, rng, rec_map, enum_map, metal_pool);
-                af.push(format!("{fnm} = {a}"));
-                rf.push(format!("{fnm}: {r}"));
-                cf.push(c);
-                mf.push(m);
+                let fkey = format!("{param_prefix}.{fnm}");
+                let field_cap = lookup_param_bound(param_bounds, fn_name, &fkey, base_cap);
+                let sub = sample_arg(
+                    fty,
+                    fn_name,
+                    &fkey,
+                    case_i,
+                    field_cap,
+                    field_cap,
+                    param_bounds,
+                    rng,
+                    rec_map,
+                    enum_map,
+                    metal_pool,
+                );
+                af.push(format!("{fnm} = {}", sub.antt));
+                rf.push(format!("{fnm}: {}", sub.rust));
+                cf.push(sub.c);
+                mf.push(sub.metal);
+                pf.push((fnm.clone(), sub.py));
             }
-            (
-                format!("(record {{ {} }})", af.join("; ")),
-                format!("{rname} {{ {} }}", rf.join(", ")),
-                format!("rg_make_{rname}({})", cf.join(", ")),
-                format!("rg_make_{rname}({})", mf.join(", ")),
-            )
+            let c_rec = format!("rg_make_{rname}({})", cf.join(", "));
+            let m_rec = format!("rg_make_{rname}({})", mf.join(", "));
+            let py =
+                crate::python_target::format_py_sample_arg(ty, "", Some((rname, &pf)), None, None);
+            SampledArg {
+                antt: format!("(record {{ {} }})", af.join("; ")),
+                rust: format!("{rname} {{ {} }}", rf.join(", ")),
+                c: c_rec,
+                metal: m_rec.clone(),
+                py,
+                metal_bind: MetalArgBind::Scalar {
+                    c_ty: rname.clone(),
+                    expr: m_rec.clone(),
+                },
+                host_c: m_rec,
+            }
         }
-        IrType::Option(_) => (
-            "none".to_string(),
-            "None".to_string(),
-            "0".to_string(),
-            "0".to_string(),
-        ),
+        IrType::Option(_) => SampledArg {
+            antt: "none".to_string(),
+            rust: "None".to_string(),
+            c: "0".to_string(),
+            metal: "0".to_string(),
+            py: "None".to_string(),
+            metal_bind: MetalArgBind::Scalar {
+                c_ty: "rg_word_t".to_string(),
+                expr: "0".to_string(),
+            },
+            host_c: "0".to_string(),
+        },
     }
 }
 
@@ -3376,7 +4213,8 @@ fn wrap_antt_to_nat(
     enum_map: &BTreeMap<String, IrEnum>,
 ) -> String {
     match ty {
-        IrType::Nat | IrType::SliceNat => expr.to_string(),
+        IrType::Nat => expr.to_string(),
+        IrType::SliceNat => format!("(rg_hash_list 17 {expr})"),
         IrType::Bool => format!("(cond {expr} 1 0)"),
         IrType::Enum(ename) => {
             let en = &enum_map[ename];
@@ -3569,13 +4407,14 @@ fn run_metal_or_c_fuzz_binary(
     emitted_code: &str,
     word_bits: u32,
     gpu_exprs: &[String],
+    grid_jobs: &[MetalGridJob],
     metal_pool: &[u64],
     c_prints_fallback: &[String],
 ) -> Result<Vec<String>, String> {
     if !cfg!(target_os = "macos") {
         return run_c_fuzz_binary(sandbox, emitted_code, c_prints_fallback);
     }
-    // Execute EVERY fuzz vector on the live Apple M4 Metal GPU!
+    // Execute EVERY fuzz vector on the live Apple M4 Metal GPU (including 256-thread parallel grids for `tabulate_range`)!
     let mut metal_shader = String::new();
     metal_shader.push_str(emitted_code);
     metal_shader.push_str(
@@ -3587,7 +4426,69 @@ fn run_metal_or_c_fuzz_binary(
     metal_shader.push_str("}\n");
 
     let shader_path = sandbox.join("fuzz_kernel.metal");
+    let host_hdr_path = sandbox.join("fuzz_header.h");
     fs::write(&shader_path, &metal_shader).map_err(|e| e.to_string())?;
+    fs::write(&host_hdr_path, emitted_code).map_err(|e| e.to_string())?;
+
+    let mut grid_dispatch_cpp = String::new();
+    if !grid_jobs.is_empty() {
+        grid_dispatch_cpp.push_str(
+            "        id<MTLBuffer> gridOutBuf = [dev newBufferWithLength:(256 * sizeof(rg_word_t)) options:MTLResourceStorageModeShared];\n",
+        );
+        grid_dispatch_cpp.push_str(
+            "        NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *psos = [NSMutableDictionary dictionary];\n",
+        );
+        grid_dispatch_cpp.push_str("        rg_word_t _gscratch[1] = { 0 };\n");
+        for job in grid_jobs {
+            grid_dispatch_cpp.push_str("        {\n");
+            grid_dispatch_cpp.push_str(&format!(
+                "            NSString *kname = @\"{}_kernel\";\n",
+                job.fn_name
+            ));
+            grid_dispatch_cpp.push_str(
+                "            id<MTLComputePipelineState> kpso = psos[kname];\n            if (!kpso) {\n                id<MTLFunction> kfn = [lib newFunctionWithName:kname];\n                if (!kfn) return 2;\n                kpso = [dev newComputePipelineStateWithFunction:kfn error:&err];\n                if (!kpso) return 2;\n                psos[kname] = kpso;\n            }\n",
+            );
+            grid_dispatch_cpp.push_str(
+                "            memset([gridOutBuf contents], 0, 256 * sizeof(rg_word_t));\n            id<MTLCommandBuffer> gcb = [q commandBuffer];\n            id<MTLComputeCommandEncoder> genc = [gcb computeCommandEncoder];\n            [genc setComputePipelineState:kpso];\n",
+            );
+            let mut bidx = 0usize;
+            for b in &job.binds {
+                match b {
+                    MetalArgBind::Slice { off, len } => {
+                        grid_dispatch_cpp.push_str(&format!(
+                            "            [genc setBuffer:inBuf offset:({off} * sizeof(rg_word_t)) atIndex:{bidx}];\n"
+                        ));
+                        bidx += 1;
+                        grid_dispatch_cpp.push_str(&format!(
+                            "            {{ rg_word_t _slen = (rg_word_t){len}UL; [genc setBytes:&_slen length:sizeof(_slen) atIndex:{bidx}]; }}\n"
+                        ));
+                        bidx += 1;
+                    }
+                    MetalArgBind::Scalar { c_ty, expr } => {
+                        grid_dispatch_cpp.push_str(&format!(
+                            "            {{ {c_ty} _sval = {expr}; [genc setBytes:&_sval length:sizeof(_sval) atIndex:{bidx}]; }}\n"
+                        ));
+                        bidx += 1;
+                    }
+                }
+            }
+            grid_dispatch_cpp.push_str(&format!(
+                "            [genc setBuffer:gridOutBuf offset:0 atIndex:{bidx}];\n"
+            ));
+            bidx += 1;
+            grid_dispatch_cpp.push_str(&format!(
+                "            {{ rg_word_t _gcap = (rg_word_t)256UL; [genc setBytes:&_gcap length:sizeof(_gcap) atIndex:{bidx}]; }}\n"
+            ));
+            grid_dispatch_cpp.push_str(
+                "            [genc dispatchThreads:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];\n            [genc endEncoding];\n            [gcb commit];\n            [gcb waitUntilCompleted];\n            if (gcb.status != MTLCommandBufferStatusCompleted) return 2;\n",
+            );
+            grid_dispatch_cpp.push_str(&format!(
+                "            rg_word_t _gn = {};\n            rg_word_t _glim = _gn < (rg_word_t)256UL ? _gn : (rg_word_t)256UL;\n            const rg_word_t *_gwords = (const rg_word_t *)[gridOutBuf contents];\n            uint64_t _gh = 17ULL;\n            for (rg_word_t _gj = 0; _gj < _glim; _gj++) {{\n                _gh = (_gh * 1000003ULL + ((uint64_t)_gwords[_gj] % 2147483647ULL) + 1ULL) % 2147483647ULL;\n            }}\n            vals[{}] = _gh;\n",
+                job.host_len_call, job.vec_idx
+            ));
+            grid_dispatch_cpp.push_str("        }\n");
+        }
+    }
 
     let mm_path = sandbox.join("fuzz_metal_runner.mm");
     let bin_path = sandbox.join("fuzz_metal_runner");
@@ -3608,6 +4509,8 @@ fn run_metal_or_c_fuzz_binary(
 #import <Metal/Metal.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
+#include "fuzz_header.h"
 static const {host_word_ty} kInPool[{pool_len}] = {{ {pool_inits} }};
 int main(int argc, char **argv) {{
     @autoreleasepool {{
@@ -3642,8 +4545,8 @@ int main(int argc, char **argv) {{
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return 2;
-        const uint64_t *vals = (const uint64_t *)[outBuf contents];
-        for (size_t i = 0; i < {n}; i++) {{
+        uint64_t *vals = (uint64_t *)[outBuf contents];
+{grid_dispatch_cpp}        for (size_t i = 0; i < {n}; i++) {{
             printf("%llu\n", (unsigned long long)vals[i]);
         }}
     }}
@@ -3701,13 +4604,16 @@ int main(int argc, char **argv) {{
 
 fn expr_uses_shifts(e: &IrExpr) -> bool {
     match e {
-        IrExpr::Bin(BinOp::Shl | BinOp::Shr, _, _) => true,
+        IrExpr::Bin(BinOp::Shl | BinOp::Shr | BinOp::WrapShl, _, _) => true,
         IrExpr::Field(a, _)
         | IrExpr::SomeVal(a)
         | IrExpr::Not(a)
         | IrExpr::SliceGetElem { idx: a, .. } => expr_uses_shifts(a),
         IrExpr::Bin(_, a, b)
         | IrExpr::Let(_, a, b)
+        | IrExpr::TabulateRange {
+            count: a, body: b, ..
+        }
         | IrExpr::SliceGetOr {
             idx: a, default: b, ..
         } => expr_uses_shifts(a) || expr_uses_shifts(b),
@@ -3755,8 +4661,144 @@ fn ir_uses_slices(ir: &IrModule) -> bool {
         .any(|f| f.params.iter().any(|(_, t)| *t == IrType::SliceNat))
 }
 
+pub(crate) fn ir_uses_out_slices(ir: &IrModule) -> bool {
+    ir.fns.iter().any(|f| f.ret == IrType::SliceNat)
+}
+
+fn expr_uses_wrap_shl(e: &IrExpr) -> bool {
+    match e {
+        IrExpr::Bin(BinOp::WrapShl, _, _) => true,
+        IrExpr::Field(a, _)
+        | IrExpr::SomeVal(a)
+        | IrExpr::Not(a)
+        | IrExpr::SliceGetElem { idx: a, .. } => expr_uses_wrap_shl(a),
+        IrExpr::Bin(_, a, b)
+        | IrExpr::Let(_, a, b)
+        | IrExpr::TabulateRange {
+            count: a, body: b, ..
+        }
+        | IrExpr::SliceGetOr {
+            idx: a, default: b, ..
+        } => expr_uses_wrap_shl(a) || expr_uses_wrap_shl(b),
+        IrExpr::Cond(c, t, f)
+        | IrExpr::FoldRange {
+            count: c,
+            init: t,
+            step: f,
+            ..
+        } => expr_uses_wrap_shl(c) || expr_uses_wrap_shl(t) || expr_uses_wrap_shl(f),
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_branch,
+            ..
+        } => {
+            expr_uses_wrap_shl(scrut)
+                || expr_uses_wrap_shl(none_branch)
+                || expr_uses_wrap_shl(some_branch)
+        }
+        IrExpr::MatchEnum { scrut, arms, .. } => {
+            expr_uses_wrap_shl(scrut) || arms.iter().any(|(_, b)| expr_uses_wrap_shl(b))
+        }
+        IrExpr::RecordLit { base, fields, .. } => {
+            base.as_ref().is_some_and(|b| expr_uses_wrap_shl(b))
+                || fields.iter().any(|(_, fe)| expr_uses_wrap_shl(fe))
+        }
+        IrExpr::Call(_, args) => args.iter().any(expr_uses_wrap_shl),
+        IrExpr::NatLit(_)
+        | IrExpr::BoolLit(_)
+        | IrExpr::Var(_)
+        | IrExpr::NoneLit(_)
+        | IrExpr::EnumLit { .. }
+        | IrExpr::SliceLen(_) => false,
+    }
+}
+
+fn ir_uses_wrap_shl(ir: &IrModule) -> bool {
+    ir.fns.iter().any(|f| expr_uses_wrap_shl(&f.body))
+}
+
 fn ir_has_defined_fold_range(ir: &IrModule) -> bool {
     ir.skipped.iter().any(|(nm, _)| nm == "fold_range")
+}
+
+fn ir_has_defined_tabulate_range(ir: &IrModule) -> bool {
+    ir.skipped.iter().any(|(nm, _)| nm == "tabulate_range")
+}
+
+fn expr_uses_tabulate_range(e: &IrExpr) -> bool {
+    match e {
+        IrExpr::TabulateRange { idx_var, .. } => idx_var != "_rg_empty",
+        IrExpr::Let(_, a, b) => expr_uses_tabulate_range(a) || expr_uses_tabulate_range(b),
+        IrExpr::Cond(c, t, f) => {
+            expr_uses_tabulate_range(c)
+                || expr_uses_tabulate_range(t)
+                || expr_uses_tabulate_range(f)
+        }
+        _ => false,
+    }
+}
+
+fn ir_uses_tabulate_range(ir: &IrModule) -> bool {
+    ir.fns.iter().any(|f| expr_uses_tabulate_range(&f.body))
+}
+
+pub(crate) fn expr_has_dynamic_loop_count(e: &IrExpr) -> bool {
+    match e {
+        IrExpr::FoldRange {
+            count, init, step, ..
+        } => {
+            !matches!(**count, IrExpr::NatLit(_))
+                || expr_has_dynamic_loop_count(count)
+                || expr_has_dynamic_loop_count(init)
+                || expr_has_dynamic_loop_count(step)
+        }
+        IrExpr::TabulateRange { count, body, .. } => {
+            !matches!(**count, IrExpr::NatLit(_))
+                || expr_has_dynamic_loop_count(count)
+                || expr_has_dynamic_loop_count(body)
+        }
+        IrExpr::Field(a, _)
+        | IrExpr::SomeVal(a)
+        | IrExpr::Not(a)
+        | IrExpr::SliceGetElem { idx: a, .. } => expr_has_dynamic_loop_count(a),
+        IrExpr::Bin(_, a, b)
+        | IrExpr::Let(_, a, b)
+        | IrExpr::SliceGetOr {
+            idx: a, default: b, ..
+        } => expr_has_dynamic_loop_count(a) || expr_has_dynamic_loop_count(b),
+        IrExpr::Cond(c, t, f) => {
+            expr_has_dynamic_loop_count(c)
+                || expr_has_dynamic_loop_count(t)
+                || expr_has_dynamic_loop_count(f)
+        }
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_branch,
+            ..
+        } => {
+            expr_has_dynamic_loop_count(scrut)
+                || expr_has_dynamic_loop_count(none_branch)
+                || expr_has_dynamic_loop_count(some_branch)
+        }
+        IrExpr::MatchEnum { scrut, arms, .. } => {
+            expr_has_dynamic_loop_count(scrut)
+                || arms.iter().any(|(_, b)| expr_has_dynamic_loop_count(b))
+        }
+        IrExpr::RecordLit { base, fields, .. } => {
+            base.as_ref()
+                .is_some_and(|b| expr_has_dynamic_loop_count(b))
+                || fields.iter().any(|(_, fe)| expr_has_dynamic_loop_count(fe))
+        }
+        IrExpr::Call(_, args) => args.iter().any(expr_has_dynamic_loop_count),
+        IrExpr::NatLit(_)
+        | IrExpr::BoolLit(_)
+        | IrExpr::Var(_)
+        | IrExpr::NoneLit(_)
+        | IrExpr::EnumLit { .. }
+        | IrExpr::SliceLen(_) => false,
+    }
 }
 
 fn expr_uses_fold_range(e: &IrExpr) -> bool {
@@ -3768,6 +4810,9 @@ fn expr_uses_fold_range(e: &IrExpr) -> bool {
         | IrExpr::SliceGetElem { idx: a, .. } => expr_uses_fold_range(a),
         IrExpr::Bin(_, a, b)
         | IrExpr::Let(_, a, b)
+        | IrExpr::TabulateRange {
+            count: a, body: b, ..
+        }
         | IrExpr::SliceGetOr {
             idx: a, default: b, ..
         } => expr_uses_fold_range(a) || expr_uses_fold_range(b),
@@ -3826,6 +4871,27 @@ fn verify_fold_range_equations(
     )
 }
 
+fn verify_tabulate_range_equations(
+    tools: &ToolPaths,
+    proj_sandbox: &Path,
+    cache_sandbox: &Path,
+    manifest: &crate::Manifest,
+    ir: &IrModule,
+) -> Result<(), String> {
+    let check_src = format!(
+        "from Prim.Native.Nat use suc, ℕ\nfrom std.List use [], ◌++◌, ◌∷◌\nfrom std.Path use refl, ◌≡◌\nfrom {} use tabulate_range\n\npub rg_tabulate_range_zero_ok : (f : ℕ → ℕ) → tabulate_range 0 f ≡ []\nunfolding tabulate_range\nrg_tabulate_range_zero_ok f = refl\n\npub rg_tabulate_range_suc_ok : (k : ℕ) (f : ℕ → ℕ) → tabulate_range (suc k) f ≡ tabulate_range k f ++ [ f k ]\nunfolding tabulate_range\nrg_tabulate_range_suc_ok k f = refl\n",
+        ir.impl_mod
+    );
+    run_ephemeral_dual_kernel_module(
+        tools,
+        proj_sandbox,
+        cache_sandbox,
+        manifest,
+        "GateTabulateRangeCheck",
+        &check_src,
+    )
+}
+
 fn run_ephemeral_dual_kernel_module(
     tools: &ToolPaths,
     proj_sandbox: &Path,
@@ -3879,13 +4945,16 @@ struct InlinedCallee {
 struct WbCtx {
     fn_name: String,
     word_bits: u32,
+    word_max: u128,
     max_input: u64,
     has_fold_range_def: bool,
     binders: Vec<(String, String)>,
     var_tys: BTreeMap<String, IrType>,
     upper_env: BTreeMap<String, Option<u128>>,
     field_upper_env: BTreeMap<(String, String), u128>,
-    slice_elem_hyps: BTreeMap<String, String>,
+    slice_len_upper: BTreeMap<String, u128>,
+    slice_elem_upper: BTreeMap<String, u128>,
+    slice_elem_hyps: BTreeMap<String, (String, u64)>,
     let_defs: BTreeMap<String, IrExpr>,
 }
 
@@ -3959,17 +5028,30 @@ fn verify_word_bounds_in_antt(
         let mut ctx = WbCtx {
             fn_name: f.name.clone(),
             word_bits,
+            word_max,
             max_input,
             has_fold_range_def,
             binders: Vec::new(),
             var_tys: BTreeMap::new(),
             upper_env: BTreeMap::new(),
             field_upper_env: BTreeMap::new(),
+            slice_len_upper: BTreeMap::new(),
+            slice_elem_upper: BTreeMap::new(),
             slice_elem_hyps: BTreeMap::new(),
             let_defs: BTreeMap::new(),
         };
 
         for (idx_p, (pname, pty)) in f.params.iter().enumerate() {
+            let p_bound = lookup_param_bound(&manifest.param_bounds, &f.name, pname, max_input);
+            if (p_bound as u128) > word_max {
+                return Err((
+                    "WORD_BOUND_UNPROVED",
+                    format!(
+                        "`param_bound` `{p_bound}` on `{}.{pname}` exceeds {word_bits}-bit word maximum `{word_max}`",
+                        f.name
+                    ),
+                ));
+            }
             let safe_p = format!("_wbp_{idx_p}_{pname}");
             body_renamed = rename_var_in_expr(&body_renamed, pname, &safe_p);
             ctx.var_tys.insert(safe_p.clone(), pty.clone());
@@ -3977,35 +5059,56 @@ fn verify_word_bounds_in_antt(
             match pty {
                 IrType::Nat => {
                     ctx.binders
-                        .push((format!("_hbp_{idx_p}"), format!("{safe_p} ≤ {max_input}")));
-                    ctx.upper_env
-                        .insert(safe_p.clone(), Some(max_input as u128));
+                        .push((format!("_hbp_{idx_p}"), format!("{safe_p} ≤ {p_bound}")));
+                    ctx.upper_env.insert(safe_p.clone(), Some(p_bound as u128));
                 }
                 IrType::Bool | IrType::Enum(_) => {}
                 IrType::SliceNat => {
+                    let slen_bound = lookup_param_bound(
+                        &manifest.param_bounds,
+                        &f.name,
+                        &format!("{pname}.len"),
+                        max_input,
+                    );
+                    if (slen_bound as u128) > word_max {
+                        return Err((
+                            "WORD_BOUND_UNPROVED",
+                            format!(
+                                "`param_bound` `{slen_bound}` on `{}.{pname}.len` exceeds {word_bits}-bit word maximum `{word_max}`",
+                                f.name
+                            ),
+                        ));
+                    }
                     ctx.binders.push((
                         format!("_hbslen_{idx_p}"),
-                        format!("length {safe_p} ≤ {max_input}"),
+                        format!("length {safe_p} ≤ {slen_bound}"),
                     ));
                     let eh = format!("_hbselem_{idx_p}");
                     ctx.binders.push((
                         eh.clone(),
-                        format!(
-                            "(_j _d : ℕ) → _d ≤ {max_input} → get_or {safe_p} _j _d ≤ {max_input}"
-                        ),
+                        format!("(_j _d : ℕ) → _d ≤ {p_bound} → get_or {safe_p} _j _d ≤ {p_bound}"),
                     ));
-                    ctx.slice_elem_hyps.insert(safe_p.clone(), eh);
+                    ctx.slice_len_upper
+                        .insert(safe_p.clone(), slen_bound as u128);
+                    ctx.slice_elem_upper.insert(safe_p.clone(), p_bound as u128);
+                    ctx.slice_elem_hyps.insert(safe_p.clone(), (eh, p_bound));
                 }
                 IrType::Record(rname) => {
                     if let Some(rec) = rec_map.get(rname) {
                         for (idx_f, (fld, fty)) in rec.fields.iter().enumerate() {
                             if *fty == IrType::Nat {
+                                let f_bound = lookup_param_bound(
+                                    &manifest.param_bounds,
+                                    &f.name,
+                                    &format!("{pname}.{fld}"),
+                                    p_bound,
+                                );
                                 ctx.binders.push((
                                     format!("_hbp_{idx_p}_{idx_f}"),
-                                    format!("{safe_p}.{fld} ≤ {max_input}"),
+                                    format!("{safe_p}.{fld} ≤ {f_bound}"),
                                 ));
                                 ctx.field_upper_env
-                                    .insert((safe_p.clone(), fld.clone()), max_input as u128);
+                                    .insert((safe_p.clone(), fld.clone()), f_bound as u128);
                             }
                         }
                     }
@@ -4015,7 +5118,7 @@ fn verify_word_bounds_in_antt(
                         ctx.binders.push((
                             format!("_hbp_{idx_p}"),
                             format!(
-                                "(elim {safe_p} [ none ↦ 0 | some _rg_ov ↦ _rg_ov ]) ≤ {max_input}"
+                                "(elim {safe_p} [ none ↦ 0 | some _rg_ov ↦ _rg_ov ]) ≤ {p_bound}"
                             ),
                         ));
                     }
@@ -4155,6 +5258,10 @@ fn check_literals_within_word(e: &IrExpr, word_max: u128, fn_name: &str) -> Resu
             check_literals_within_word(init, word_max, fn_name)?;
             check_literals_within_word(step, word_max, fn_name)
         }
+        IrExpr::TabulateRange { count, body, .. } => {
+            check_literals_within_word(count, word_max, fn_name)?;
+            check_literals_within_word(body, word_max, fn_name)
+        }
         IrExpr::Call(_, args) => {
             for a in args {
                 check_literals_within_word(a, word_max, fn_name)?;
@@ -4285,6 +5392,22 @@ fn inline_calls_in_expr(
                 acc_var: fav,
                 idx_var: fiv,
                 step: Box::new(nstep),
+            }
+        }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            let ncount = inline_calls_in_expr(count, callees, fresh_id);
+            let fiv = format!("{idx_var}_ti{}", *fresh_id);
+            *fresh_id += 1;
+            let rbody = rename_var_in_expr(body, idx_var, &fiv);
+            let nbody = inline_calls_in_expr(&rbody, callees, fresh_id);
+            IrExpr::TabulateRange {
+                count: Box::new(ncount),
+                idx_var: fiv,
+                body: Box::new(nbody),
             }
         }
         IrExpr::Call(fname, args) => {
@@ -4445,6 +5568,22 @@ fn freshen_internal_binders(e: &IrExpr, fresh_id: &mut usize) -> IrExpr {
                 step: Box::new(nstep),
             }
         }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            let ncount = freshen_internal_binders(count, fresh_id);
+            let fiv = format!("{idx_var}_fti{}", *fresh_id);
+            *fresh_id += 1;
+            let rbody = rename_var_in_expr(body, idx_var, &fiv);
+            let nbody = freshen_internal_binders(&rbody, fresh_id);
+            IrExpr::TabulateRange {
+                count: Box::new(ncount),
+                idx_var: fiv,
+                body: Box::new(nbody),
+            }
+        }
         IrExpr::Call(fnm, args) => IrExpr::Call(
             fnm.clone(),
             args.iter()
@@ -4497,6 +5636,7 @@ fn collect_wb_obligations(
                 fn_ret_map,
                 &ctx.var_tys,
                 ctx.has_fold_range_def,
+                ctx.word_max,
             );
             let goal_prop = format!("{idx_antt} < length {slice_var}");
             push_wb_obligation(
@@ -4521,6 +5661,7 @@ fn collect_wb_obligations(
                 fn_ret_map,
                 &ctx.var_tys,
                 ctx.has_fold_range_def,
+                ctx.word_max,
             );
             for (vname, arm_e) in arms {
                 let id = *fresh_id;
@@ -4554,8 +5695,14 @@ fn collect_wb_obligations(
                 let mut rhs_ctx = ctx.clone();
                 let pid = *fresh_id;
                 *fresh_id += 1;
-                let ca =
-                    render_antt_expr(a, rec_map, fn_ret_map, &ctx.var_tys, ctx.has_fold_range_def);
+                let ca = render_antt_expr(
+                    a,
+                    rec_map,
+                    fn_ret_map,
+                    &ctx.var_tys,
+                    ctx.has_fold_range_def,
+                    ctx.word_max,
+                );
                 rhs_ctx
                     .binders
                     .push((format!("_hand_{pid}"), format!("{ca} ≡ true")));
@@ -4566,8 +5713,14 @@ fn collect_wb_obligations(
                 let mut rhs_ctx = ctx.clone();
                 let pid = *fresh_id;
                 *fresh_id += 1;
-                let ca =
-                    render_antt_expr(a, rec_map, fn_ret_map, &ctx.var_tys, ctx.has_fold_range_def);
+                let ca = render_antt_expr(
+                    a,
+                    rec_map,
+                    fn_ret_map,
+                    &ctx.var_tys,
+                    ctx.has_fold_range_def,
+                    ctx.word_max,
+                );
                 rhs_ctx
                     .binders
                     .push((format!("_hor_{pid}"), format!("{ca} ≡ false")));
@@ -4580,9 +5733,15 @@ fn collect_wb_obligations(
                 );
             }
 
-            if matches!(op, BinOp::Shl | BinOp::Shr) {
-                let kb =
-                    render_antt_expr(b, rec_map, fn_ret_map, &ctx.var_tys, ctx.has_fold_range_def);
+            if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::WrapShl) {
+                let kb = render_antt_expr(
+                    b,
+                    rec_map,
+                    fn_ret_map,
+                    &ctx.var_tys,
+                    ctx.has_fold_range_def,
+                    ctx.word_max,
+                );
                 let shift_prop = format!("{kb} < {}", ctx.word_bits);
                 push_wb_obligation(
                     WbKind::ShiftWidth,
@@ -4598,8 +5757,14 @@ fn collect_wb_obligations(
             }
 
             if matches!(op, BinOp::Add | BinOp::Mul | BinOp::Shl) {
-                let expr_antt =
-                    render_antt_expr(e, rec_map, fn_ret_map, &ctx.var_tys, ctx.has_fold_range_def);
+                let expr_antt = render_antt_expr(
+                    e,
+                    rec_map,
+                    fn_ret_map,
+                    &ctx.var_tys,
+                    ctx.has_fold_range_def,
+                    ctx.word_max,
+                );
                 let goal_prop = format!("{expr_antt} ≤ {word_max}");
                 push_wb_obligation(
                     WbKind::WordBound,
@@ -4618,7 +5783,14 @@ fn collect_wb_obligations(
             collect_wb_obligations(
                 c, ctx, rec_map, fn_ret_map, word_max, fresh_id, fn_ob_idx, out,
             );
-            let ce = render_antt_expr(c, rec_map, fn_ret_map, &ctx.var_tys, ctx.has_fold_range_def);
+            let ce = render_antt_expr(
+                c,
+                rec_map,
+                fn_ret_map,
+                &ctx.var_tys,
+                ctx.has_fold_range_def,
+                ctx.word_max,
+            );
             let pid = *fresh_id;
             *fresh_id += 1;
 
@@ -4652,6 +5824,7 @@ fn collect_wb_obligations(
                 fn_ret_map,
                 &ctx.var_tys,
                 ctx.has_fold_range_def,
+                ctx.word_max,
             );
             let mut b_ctx = ctx.clone();
             b_ctx.var_tys.insert(lv.clone(), vty.clone());
@@ -4661,13 +5834,7 @@ fn collect_wb_obligations(
                 .push((format!("_hlet_{id}"), format!("{lv} ≡ {val_antt}")));
             b_ctx.let_defs.insert(lv.clone(), (**val).clone());
 
-            let ub = static_upper_bound(
-                val,
-                ctx.max_input,
-                &ctx.upper_env,
-                &ctx.field_upper_env,
-                &ctx.let_defs,
-            );
+            let ub = static_upper_bound(val, ctx, &ctx.upper_env);
             b_ctx.upper_env.insert(lv.clone(), ub);
             propagate_record_field_bounds(&lv, val, &vty, ctx, &mut b_ctx, rec_map);
 
@@ -4696,6 +5863,7 @@ fn collect_wb_obligations(
                 fn_ret_map,
                 &ctx.var_tys,
                 ctx.has_fold_range_def,
+                ctx.word_max,
             );
             let id = *fresh_id;
             *fresh_id += 1;
@@ -4753,6 +5921,7 @@ fn collect_wb_obligations(
                 fn_ret_map,
                 &ctx.var_tys,
                 ctx.has_fold_range_def,
+                ctx.word_max,
             );
 
             let mut step_ctx = ctx.clone();
@@ -4766,13 +5935,7 @@ fn collect_wb_obligations(
             step_ctx
                 .binders
                 .push((format!("_hidx_{id}"), format!("{iv} < {count_antt}")));
-            let count_ub = static_upper_bound(
-                count,
-                ctx.max_input,
-                &ctx.upper_env,
-                &ctx.field_upper_env,
-                &ctx.let_defs,
-            );
+            let count_ub = static_upper_bound(count, ctx, &ctx.upper_env);
             step_ctx
                 .upper_env
                 .insert(iv.clone(), count_ub.map(|u| u.saturating_sub(1)));
@@ -4780,17 +5943,14 @@ fn collect_wb_obligations(
             let r1 = rename_var_in_expr(step, acc_var, &av);
             let r2 = rename_var_in_expr(&r1, idx_var, &iv);
 
-            // Synthesize & dual-kernel-prove a fixed-point loop accumulator upper bound `inv_ub <= word_max`
-            // (`init <= inv_ub` AND `av <= inv_ub -> step(av, iv) <= inv_ub`) when `acc_ty == IrType::Nat`!
+            // Synthesize & dual-kernel-prove either:
+            //   1. Constant fixed-point accumulator invariant `av <= inv_ub` (`init <= inv_ub`, `step <= inv_ub`), OR
+            //   2. Indexed linear accumulation invariant `av <= init_ub + iv * delta`
+            //      (`init <= init_ub`, `init_ub + count * delta <= word_max`, `step <= init_ub + (iv + 1) * delta`)!
             if acc_ty == IrType::Nat
-                && let Some(mut cand_u) = static_upper_bound(
-                    init,
-                    ctx.max_input,
-                    &ctx.upper_env,
-                    &ctx.field_upper_env,
-                    &ctx.let_defs,
-                )
+                && let Some(init_ub) = static_upper_bound(init, ctx, &ctx.upper_env)
             {
+                let mut cand_u = init_ub;
                 let mut found_inv: Option<u128> = None;
                 for _ in 0..4 {
                     if cand_u > word_max {
@@ -4798,13 +5958,7 @@ fn collect_wb_obligations(
                     }
                     let mut probe_env = step_ctx.upper_env.clone();
                     probe_env.insert(av.clone(), Some(cand_u));
-                    let Some(next_u) = static_upper_bound(
-                        &r2,
-                        step_ctx.max_input,
-                        &probe_env,
-                        &step_ctx.field_upper_env,
-                        &step_ctx.let_defs,
-                    ) else {
+                    let Some(next_u) = static_upper_bound(&r2, &step_ctx, &probe_env) else {
                         break;
                     };
                     if next_u <= cand_u {
@@ -4813,14 +5967,15 @@ fn collect_wb_obligations(
                     }
                     cand_u = next_u;
                 }
+                let init_antt = render_antt_expr(
+                    init,
+                    rec_map,
+                    fn_ret_map,
+                    &ctx.var_tys,
+                    ctx.has_fold_range_def,
+                    ctx.word_max,
+                );
                 if let Some(inv_ub) = found_inv {
-                    let init_antt = render_antt_expr(
-                        init,
-                        rec_map,
-                        fn_ret_map,
-                        &ctx.var_tys,
-                        ctx.has_fold_range_def,
-                    );
                     let base_prop = format!("{init_antt} ≤ {inv_ub}");
                     push_wb_obligation(
                         WbKind::WordBound,
@@ -4845,6 +6000,7 @@ fn collect_wb_obligations(
                         fn_ret_map,
                         &step_ctx.var_tys,
                         step_ctx.has_fold_range_def,
+                        step_ctx.word_max,
                     );
                     let pres_prop = format!("{step_antt} ≤ {inv_ub}");
                     push_wb_obligation(
@@ -4858,11 +6014,131 @@ fn collect_wb_obligations(
                         fn_ob_idx,
                         out,
                     );
+                } else if let Some(n_max) = count_ub {
+                    let mut probe_init = step_ctx.upper_env.clone();
+                    probe_init.insert(av.clone(), Some(init_ub));
+                    if let Some(u_after_one) = static_upper_bound(&r2, &step_ctx, &probe_init) {
+                        let delta = u_after_one.saturating_sub(init_ub);
+                        if delta > 0
+                            && let Some(prod) = n_max.checked_mul(delta)
+                            && let Some(total_ub) = init_ub.checked_add(prod)
+                            && total_ub <= word_max
+                        {
+                            let max_pre = init_ub + n_max.saturating_sub(1) * delta;
+                            let mut probe_max = step_ctx.upper_env.clone();
+                            probe_max.insert(av.clone(), Some(max_pre));
+                            if static_upper_bound(&r2, &step_ctx, &probe_max)
+                                .is_some_and(|u| u <= total_ub)
+                            {
+                                let base_prop = format!("{init_antt} ≤ {init_ub}");
+                                push_wb_obligation(
+                                    WbKind::WordBound,
+                                    &base_prop,
+                                    &base_prop,
+                                    init,
+                                    ctx,
+                                    rec_map,
+                                    fn_ret_map,
+                                    fn_ob_idx,
+                                    out,
+                                );
+
+                                let cap_prop =
+                                    format!("{init_ub} + {count_antt} * {delta} ≤ {word_max}");
+                                push_wb_obligation(
+                                    WbKind::WordBound,
+                                    &cap_prop,
+                                    &cap_prop,
+                                    count,
+                                    ctx,
+                                    rec_map,
+                                    fn_ret_map,
+                                    fn_ob_idx,
+                                    out,
+                                );
+
+                                step_ctx.binders.push((
+                                    format!("_hacc_inv_{id}"),
+                                    format!("{av} ≤ {init_ub} + {iv} * {delta}"),
+                                ));
+                                step_ctx.upper_env.insert(av.clone(), Some(max_pre));
+
+                                let step_antt = render_antt_expr(
+                                    &r2,
+                                    rec_map,
+                                    fn_ret_map,
+                                    &step_ctx.var_tys,
+                                    step_ctx.has_fold_range_def,
+                                    step_ctx.word_max,
+                                );
+                                let pres_prop =
+                                    format!("{step_antt} ≤ {init_ub} + ({iv} + 1) * {delta}");
+                                push_wb_obligation(
+                                    WbKind::WordBound,
+                                    &pres_prop,
+                                    &pres_prop,
+                                    &r2,
+                                    &step_ctx,
+                                    rec_map,
+                                    fn_ret_map,
+                                    fn_ob_idx,
+                                    out,
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
             collect_wb_obligations(
                 &r2, &step_ctx, rec_map, fn_ret_map, word_max, fresh_id, fn_ob_idx, out,
+            );
+        }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            collect_wb_obligations(
+                count, ctx, rec_map, fn_ret_map, word_max, fresh_id, fn_ob_idx, out,
+            );
+            let count_antt = render_antt_expr(
+                count,
+                rec_map,
+                fn_ret_map,
+                &ctx.var_tys,
+                ctx.has_fold_range_def,
+                ctx.word_max,
+            );
+            let cnt_prop = format!("{count_antt} ≤ {word_max}");
+            push_wb_obligation(
+                WbKind::WordBound,
+                &cnt_prop,
+                &count_antt,
+                count,
+                ctx,
+                rec_map,
+                fn_ret_map,
+                fn_ob_idx,
+                out,
+            );
+
+            let id = *fresh_id;
+            *fresh_id += 1;
+            let iv = format!("_wbtidx_{idx_var}_{id}");
+            let mut elem_ctx = ctx.clone();
+            elem_ctx.var_tys.insert(iv.clone(), IrType::Nat);
+            elem_ctx.binders.push((iv.clone(), "ℕ".to_string()));
+            elem_ctx
+                .binders
+                .push((format!("_htidx_{id}"), format!("{iv} < {count_antt}")));
+            let count_ub = static_upper_bound(count, ctx, &ctx.upper_env);
+            elem_ctx
+                .upper_env
+                .insert(iv.clone(), count_ub.map(|u| u.saturating_sub(1)));
+            let rbody = rename_var_in_expr(body, idx_var, &iv);
+            collect_wb_obligations(
+                &rbody, &elem_ctx, rec_map, fn_ret_map, word_max, fresh_id, fn_ob_idx, out,
             );
         }
         IrExpr::Call(_, args) => {
@@ -4912,13 +6188,7 @@ fn propagate_record_field_bounds(
                 }
             }
             for (fld, fe) in fields {
-                if let Some(ub) = static_upper_bound(
-                    fe,
-                    src_ctx.max_input,
-                    &src_ctx.upper_env,
-                    &src_ctx.field_upper_env,
-                    &src_ctx.let_defs,
-                ) {
+                if let Some(ub) = static_upper_bound(fe, src_ctx, &src_ctx.upper_env) {
                     dst_ctx
                         .field_upper_env
                         .insert((lv.to_string(), fld.clone()), ub);
@@ -4956,10 +6226,23 @@ fn push_wb_obligation(
         .map(|(n, _)| n.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    let needs_bit_laws = ["bit_and", "bit_or", "bit_xor"]
-        .iter()
-        .any(|sym| contains_antt_ident(&sig_tele, sym) || contains_antt_ident(goal_prop, sym));
-    let proof_term = emit_wb_proof_term(proof_focus_expr, needs_bit_laws, ctx, rec_map, fn_ret_map);
+    let needs_bit_or_pow =
+        contains_antt_ident(&sig_tele, "bit_or") || contains_antt_ident(goal_prop, "bit_or");
+    let needs_bit_xor_pow =
+        contains_antt_ident(&sig_tele, "bit_xor") || contains_antt_ident(goal_prop, "bit_xor");
+    let needs_bit_laws = needs_bit_or_pow
+        || needs_bit_xor_pow
+        || contains_antt_ident(&sig_tele, "bit_and")
+        || contains_antt_ident(goal_prop, "bit_and");
+    let proof_term = emit_wb_proof_term(
+        proof_focus_expr,
+        needs_bit_laws,
+        needs_bit_or_pow,
+        needs_bit_xor_pow,
+        ctx,
+        rec_map,
+        fn_ret_map,
+    );
     let unfold_line = if contains_antt_ident(&sig_tele, "fold_range")
         || contains_antt_ident(goal_prop, "fold_range")
     {
@@ -4985,53 +6268,80 @@ fn push_wb_obligation(
 
 fn static_upper_bound(
     e: &IrExpr,
-    max_input: u64,
+    ctx: &WbCtx,
     upper_env: &BTreeMap<String, Option<u128>>,
-    field_upper_env: &BTreeMap<(String, String), u128>,
-    let_defs: &BTreeMap<String, IrExpr>,
 ) -> Option<u128> {
     match e {
         IrExpr::NatLit(n) => Some(*n as u128),
-        IrExpr::SliceLen(_) | IrExpr::SliceGetOr { .. } => Some(max_input as u128),
+        IrExpr::SliceLen(s) => Some(
+            ctx.slice_len_upper
+                .get(s)
+                .copied()
+                .unwrap_or(ctx.max_input as u128),
+        ),
+        IrExpr::SliceGetOr {
+            slice_var, default, ..
+        } => {
+            let eu = ctx
+                .slice_elem_upper
+                .get(slice_var)
+                .copied()
+                .unwrap_or(ctx.max_input as u128);
+            let du = static_upper_bound(default, ctx, upper_env)?;
+            Some(eu.max(du))
+        }
         IrExpr::Var(v) => {
             if let Some(slot) = upper_env.get(v) {
                 return *slot;
             }
-            let_defs.get(v).and_then(|d| {
-                static_upper_bound(d, max_input, upper_env, field_upper_env, let_defs)
-            })
+            ctx.let_defs
+                .get(v)
+                .and_then(|d| static_upper_bound(d, ctx, upper_env))
         }
         IrExpr::Field(base, fld) => match &**base {
-            IrExpr::Var(rv) => field_upper_env.get(&(rv.clone(), fld.clone())).copied(),
-            IrExpr::RecordLit { fields, .. } => {
-                fields.iter().find(|(k, _)| k == fld).and_then(|(_, fe)| {
-                    static_upper_bound(fe, max_input, upper_env, field_upper_env, let_defs)
-                })
-            }
+            IrExpr::Var(rv) => ctx.field_upper_env.get(&(rv.clone(), fld.clone())).copied(),
+            IrExpr::RecordLit { fields, .. } => fields
+                .iter()
+                .find(|(k, _)| k == fld)
+                .and_then(|(_, fe)| static_upper_bound(fe, ctx, upper_env)),
             _ => None,
         },
         IrExpr::Bin(op, a, b) => {
-            let ua = static_upper_bound(a, max_input, upper_env, field_upper_env, let_defs)?;
+            if matches!(op, BinOp::WrapAdd | BinOp::WrapMul | BinOp::WrapShl) {
+                return Some(ctx.word_max);
+            }
+            let ua = static_upper_bound(a, ctx, upper_env)?;
             match op {
-                BinOp::Add | BinOp::BitOr | BinOp::BitXor => {
-                    let ub =
-                        static_upper_bound(b, max_input, upper_env, field_upper_env, let_defs)?;
+                BinOp::Add => {
+                    let ub = static_upper_bound(b, ctx, upper_env)?;
                     ua.checked_add(ub)
                 }
+                BinOp::BitOr | BinOp::BitXor => {
+                    let ub = static_upper_bound(b, ctx, upper_env)?;
+                    let m = ua.max(ub);
+                    let pow2_mask = if m == 0 {
+                        0
+                    } else {
+                        let bits = 128 - m.leading_zeros();
+                        if bits >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << bits) - 1
+                        }
+                    };
+                    Some(ua.saturating_add(ub).min(pow2_mask))
+                }
                 BinOp::BitAnd => {
-                    let ub =
-                        static_upper_bound(b, max_input, upper_env, field_upper_env, let_defs)?;
+                    let ub = static_upper_bound(b, ctx, upper_env)?;
                     Some(ua.min(ub))
                 }
                 BinOp::Sub => Some(ua),
                 BinOp::Mul => {
-                    let ub =
-                        static_upper_bound(b, max_input, upper_env, field_upper_env, let_defs)?;
+                    let ub = static_upper_bound(b, ctx, upper_env)?;
                     ua.checked_mul(ub)
                 }
                 BinOp::Shl => {
-                    let uk =
-                        static_upper_bound(b, max_input, upper_env, field_upper_env, let_defs)?;
+                    let uk = static_upper_bound(b, ctx, upper_env)?;
                     if uk < 128 {
                         ua.checked_mul(1u128 << (uk as u32))
                     } else {
@@ -5069,8 +6379,8 @@ fn static_upper_bound(
             }
         }
         IrExpr::Cond(c, t, f) => {
-            let ut = static_upper_bound(t, max_input, upper_env, field_upper_env, let_defs)?;
-            let uf = static_upper_bound(f, max_input, upper_env, field_upper_env, let_defs)?;
+            let ut = static_upper_bound(t, ctx, upper_env)?;
+            let uf = static_upper_bound(f, ctx, upper_env)?;
             if let IrExpr::Bin(BinOp::Le | BinOp::Lt, a, b) = &**c
                 && **a == **t
                 && **b == **f
@@ -5082,21 +6392,15 @@ fn static_upper_bound(
         IrExpr::MatchEnum { arms, .. } => {
             let mut acc = 0u128;
             for (_, b) in arms {
-                acc = acc.max(static_upper_bound(
-                    b,
-                    max_input,
-                    upper_env,
-                    field_upper_env,
-                    let_defs,
-                )?);
+                acc = acc.max(static_upper_bound(b, ctx, upper_env)?);
             }
             Some(acc)
         }
         IrExpr::Let(v, val, body) => {
-            let uv = static_upper_bound(val, max_input, upper_env, field_upper_env, let_defs);
+            let uv = static_upper_bound(val, ctx, upper_env);
             let mut next = upper_env.clone();
             next.insert(v.clone(), uv);
-            static_upper_bound(body, max_input, &next, field_upper_env, let_defs)
+            static_upper_bound(body, ctx, &next)
         }
         _ => None,
     }
@@ -5109,6 +6413,7 @@ fn expr_mul_degree(e: &IrExpr, let_defs: &BTreeMap<String, IrExpr>) -> usize {
             .get(v)
             .map_or(1, |d| expr_mul_degree(d, let_defs).max(1)),
         IrExpr::Field(_, _) | IrExpr::SliceLen(_) | IrExpr::SliceGetOr { .. } => 1,
+        IrExpr::Bin(BinOp::WrapAdd | BinOp::WrapMul | BinOp::WrapShl, _, _) => 1,
         IrExpr::Bin(BinOp::Mul, a, b) => {
             expr_mul_degree(a, let_defs) + expr_mul_degree(b, let_defs)
         }
@@ -5142,6 +6447,8 @@ fn expr_mul_degree(e: &IrExpr, let_defs: &BTreeMap<String, IrExpr>) -> usize {
 fn emit_wb_proof_term(
     e: &IrExpr,
     needs_bit_laws: bool,
+    needs_bit_or_pow: bool,
+    needs_bit_xor_pow: bool,
     ctx: &WbCtx,
     rec_map: &BTreeMap<String, IrRecord>,
     fn_ret_map: &BTreeMap<String, IrType>,
@@ -5157,28 +6464,35 @@ fn emit_wb_proof_term(
     let mut out = String::new();
     let mut slice_hyp_names: Vec<String> = Vec::new();
     for (idx_s, (svar, idx_s_antt, def_s_antt)) in slice_reads.iter().enumerate() {
-        if let Some(eh) = ctx.slice_elem_hyps.get(svar) {
+        if let Some((eh, elem_bound)) = ctx.slice_elem_hyps.get(svar) {
             let sname = format!("_hse{idx_s}");
             out.push_str(&format!(
-                "let {sname} : get_or {svar} {idx_s_antt} {def_s_antt} ≤ {} = {eh} {idx_s_antt} {def_s_antt} grind in ",
-                ctx.max_input
+                "let {sname} : get_or {svar} {idx_s_antt} {def_s_antt} ≤ {elem_bound} = {eh} {idx_s_antt} {def_s_antt} grind in "
             ));
             slice_hyp_names.push(sname);
         }
     }
 
+    let mut bit_items: Vec<String> = Vec::new();
+    if needs_bit_laws {
+        bit_items.push("bit_laws".to_string());
+    }
+    if needs_bit_or_pow {
+        bit_items.push(format!("bit_or-lt-two-pow {}", ctx.word_bits));
+    }
+    if needs_bit_xor_pow {
+        bit_items.push(format!("bit_xor-lt-two-pow {}", ctx.word_bits));
+    }
+
     if hints.is_empty() && slice_hyp_names.is_empty() {
-        return if needs_bit_laws {
-            "grind bit_laws".to_string()
-        } else {
-            "grind".to_string()
+        return match bit_items.len() {
+            0 => "grind".to_string(),
+            1 => format!("grind {}", bit_items[0]),
+            _ => format!("grind ({})", bit_items.join(", ")),
         };
     }
 
-    let mut base_hyps: Vec<String> = Vec::new();
-    if needs_bit_laws {
-        base_hyps.push("bit_laws".to_string());
-    }
+    let mut base_hyps: Vec<String> = bit_items;
     for (n, _) in &ctx.binders {
         if n.starts_with("_h") && !n.starts_with("_hbselem_") {
             base_hyps.push(n.clone());
@@ -5220,6 +6534,7 @@ fn collect_slice_reads(
                 fn_ret_map,
                 &ctx.var_tys,
                 ctx.has_fold_range_def,
+                ctx.word_max,
             );
             let da = render_antt_expr(
                 default,
@@ -5227,6 +6542,7 @@ fn collect_slice_reads(
                 fn_ret_map,
                 &ctx.var_tys,
                 ctx.has_fold_range_def,
+                ctx.word_max,
             );
             let entry = (slice_var.clone(), ia, da);
             if !out.contains(&entry) {
@@ -5275,7 +6591,17 @@ fn expr_uses_bitwise(e: &IrExpr, let_defs: &BTreeMap<String, IrExpr>) -> bool {
         IrExpr::Var(v) => let_defs
             .get(v)
             .is_some_and(|d| expr_uses_bitwise(d, let_defs)),
-        IrExpr::Bin(BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shr, _, _) => true,
+        IrExpr::Bin(
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shr
+            | BinOp::WrapAdd
+            | BinOp::WrapMul
+            | BinOp::WrapShl,
+            _,
+            _,
+        ) => true,
         IrExpr::Bin(_, a, b) | IrExpr::Let(_, a, b) => {
             expr_uses_bitwise(a, let_defs) || expr_uses_bitwise(b, let_defs)
         }
@@ -5309,13 +6635,7 @@ fn collect_poly_subbounds(
                 }
                 let child_deps =
                     collect_poly_subbounds(def, false, ctx, rec_map, fn_ret_map, hints, memo);
-                if let Some(ub) = static_upper_bound(
-                    def,
-                    ctx.max_input,
-                    &ctx.upper_env,
-                    &ctx.field_upper_env,
-                    &ctx.let_defs,
-                ) {
+                if let Some(ub) = static_upper_bound(def, ctx, &ctx.upper_env) {
                     let hname = format!("_hsub{}", hints.len());
                     hints.push((hname.clone(), format!("{v} ≤ {ub}"), child_deps));
                     memo.insert(v.clone(), hname.clone());
@@ -5332,13 +6652,7 @@ fn collect_poly_subbounds(
             for factor in [a.as_ref(), b.as_ref()] {
                 if !matches!(factor, IrExpr::Var(_) | IrExpr::NatLit(_))
                     && expr_uses_bitwise(factor, &ctx.let_defs)
-                    && let Some(uf) = static_upper_bound(
-                        factor,
-                        ctx.max_input,
-                        &ctx.upper_env,
-                        &ctx.field_upper_env,
-                        &ctx.let_defs,
-                    )
+                    && let Some(uf) = static_upper_bound(factor, ctx, &ctx.upper_env)
                 {
                     let fe = render_antt_expr(
                         factor,
@@ -5346,6 +6660,7 @@ fn collect_poly_subbounds(
                         fn_ret_map,
                         &ctx.var_tys,
                         ctx.has_fold_range_def,
+                        ctx.word_max,
                     );
                     if let Some(existing) = memo.get(&fe) {
                         if !deps.contains(existing) {
@@ -5366,16 +6681,16 @@ fn collect_poly_subbounds(
             }
             if !is_root
                 && da + db >= 2
-                && let Some(ue) = static_upper_bound(
-                    e,
-                    ctx.max_input,
-                    &ctx.upper_env,
-                    &ctx.field_upper_env,
-                    &ctx.let_defs,
-                )
+                && let Some(ue) = static_upper_bound(e, ctx, &ctx.upper_env)
             {
-                let ee =
-                    render_antt_expr(e, rec_map, fn_ret_map, &ctx.var_tys, ctx.has_fold_range_def);
+                let ee = render_antt_expr(
+                    e,
+                    rec_map,
+                    fn_ret_map,
+                    &ctx.var_tys,
+                    ctx.has_fold_range_def,
+                    ctx.word_max,
+                );
                 if let Some(existing) = memo.get(&ee) {
                     return vec![existing.clone()];
                 }
@@ -5438,6 +6753,7 @@ fn render_antt_expr(
     fn_ret_map: &BTreeMap<String, IrType>,
     var_tys: &BTreeMap<String, IrType>,
     has_fold_range_def: bool,
+    word_max: u128,
 ) -> String {
     match e {
         IrExpr::NatLit(n) => n.to_string(),
@@ -5451,15 +6767,43 @@ fn render_antt_expr(
             default,
         } => format!(
             "(get_or {slice_var} {} {})",
-            render_antt_expr(idx, rec_map, fn_ret_map, var_tys, has_fold_range_def),
-            render_antt_expr(default, rec_map, fn_ret_map, var_tys, has_fold_range_def)
+            render_antt_expr(
+                idx,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max
+            ),
+            render_antt_expr(
+                default,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max
+            )
         ),
         IrExpr::SliceGetElem { slice_var, idx } => format!(
             "(get_elem? {slice_var} {})",
-            render_antt_expr(idx, rec_map, fn_ret_map, var_tys, has_fold_range_def)
+            render_antt_expr(
+                idx,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max
+            )
         ),
         IrExpr::Field(base, f) => {
-            let b = render_antt_expr(base, rec_map, fn_ret_map, var_tys, has_fold_range_def);
+            let b = render_antt_expr(
+                base,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max,
+            );
             if matches!(**base, IrExpr::Var(_)) {
                 format!("{b}.{f}")
             } else {
@@ -5469,21 +6813,52 @@ fn render_antt_expr(
         IrExpr::NoneLit(_) => "none".to_string(),
         IrExpr::SomeVal(v) => format!(
             "(some {})",
-            render_antt_expr(v, rec_map, fn_ret_map, var_tys, has_fold_range_def)
+            render_antt_expr(
+                v,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max
+            )
         ),
         IrExpr::Not(v) => format!(
             "(not {})",
-            render_antt_expr(v, rec_map, fn_ret_map, var_tys, has_fold_range_def)
+            render_antt_expr(
+                v,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max
+            )
         ),
         IrExpr::Bin(op, a, b) => {
-            let la = render_antt_expr(a, rec_map, fn_ret_map, var_tys, has_fold_range_def);
-            let lb = render_antt_expr(b, rec_map, fn_ret_map, var_tys, has_fold_range_def);
+            let la = render_antt_expr(
+                a,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max,
+            );
+            let lb = render_antt_expr(
+                b,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max,
+            );
             match op {
                 BinOp::Add => format!("({la} + {lb})"),
                 BinOp::Sub => format!("({la} - {lb})"),
                 BinOp::Mul => format!("({la} * {lb})"),
                 BinOp::Div => format!("({la} / {lb})"),
                 BinOp::Mod => format!("({la} % {lb})"),
+                BinOp::WrapAdd => format!("(bit_and ({la} + {lb}) {word_max})"),
+                BinOp::WrapMul => format!("(bit_and ({la} * {lb}) {word_max})"),
+                BinOp::WrapShl => format!("(bit_and ({la} * (2 ^ {lb})) {word_max})"),
                 BinOp::BitAnd => format!("(bit_and {la} {lb})"),
                 BinOp::BitOr => format!("(bit_or {la} {lb})"),
                 BinOp::BitXor => format!("(bit_xor {la} {lb})"),
@@ -5498,16 +6873,51 @@ fn render_antt_expr(
         }
         IrExpr::Cond(c, t, f) => format!(
             "(cond {} {} {})",
-            render_antt_expr(c, rec_map, fn_ret_map, var_tys, has_fold_range_def),
-            render_antt_expr(t, rec_map, fn_ret_map, var_tys, has_fold_range_def),
-            render_antt_expr(f, rec_map, fn_ret_map, var_tys, has_fold_range_def)
+            render_antt_expr(
+                c,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max
+            ),
+            render_antt_expr(
+                t,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max
+            ),
+            render_antt_expr(
+                f,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max
+            )
         ),
         IrExpr::Let(v, val, body) => {
             let vty = infer_c_expr_type(val, rec_map, fn_ret_map, var_tys);
-            let val_s = render_antt_expr(val, rec_map, fn_ret_map, var_tys, has_fold_range_def);
+            let val_s = render_antt_expr(
+                val,
+                rec_map,
+                fn_ret_map,
+                var_tys,
+                has_fold_range_def,
+                word_max,
+            );
             let mut next = var_tys.clone();
             next.insert(v.clone(), vty.clone());
-            let body_s = render_antt_expr(body, rec_map, fn_ret_map, &next, has_fold_range_def);
+            let body_s = render_antt_expr(
+                body,
+                rec_map,
+                fn_ret_map,
+                &next,
+                has_fold_range_def,
+                word_max,
+            );
             format!(
                 "(let {v} : {} = {val_s} in {body_s})",
                 render_antt_type(&vty)
@@ -5528,15 +6938,30 @@ fn render_antt_expr(
             next.insert(some_var.clone(), inner);
             format!(
                 "(elim {} [ none ↦ {} | some {some_var} ↦ {} ])",
-                render_antt_expr(scrut, rec_map, fn_ret_map, var_tys, has_fold_range_def),
+                render_antt_expr(
+                    scrut,
+                    rec_map,
+                    fn_ret_map,
+                    var_tys,
+                    has_fold_range_def,
+                    word_max
+                ),
                 render_antt_expr(
                     none_branch,
                     rec_map,
                     fn_ret_map,
                     var_tys,
-                    has_fold_range_def
+                    has_fold_range_def,
+                    word_max
                 ),
-                render_antt_expr(some_branch, rec_map, fn_ret_map, &next, has_fold_range_def)
+                render_antt_expr(
+                    some_branch,
+                    rec_map,
+                    fn_ret_map,
+                    &next,
+                    has_fold_range_def,
+                    word_max
+                )
             )
         }
         IrExpr::MatchEnum { scrut, arms, .. } => {
@@ -5545,13 +6970,27 @@ fn render_antt_expr(
                 .map(|(v, b)| {
                     format!(
                         "{v} ↦ {}",
-                        render_antt_expr(b, rec_map, fn_ret_map, var_tys, has_fold_range_def)
+                        render_antt_expr(
+                            b,
+                            rec_map,
+                            fn_ret_map,
+                            var_tys,
+                            has_fold_range_def,
+                            word_max
+                        )
                     )
                 })
                 .collect();
             format!(
                 "(elim {} [ {} ])",
-                render_antt_expr(scrut, rec_map, fn_ret_map, var_tys, has_fold_range_def),
+                render_antt_expr(
+                    scrut,
+                    rec_map,
+                    fn_ret_map,
+                    var_tys,
+                    has_fold_range_def,
+                    word_max
+                ),
                 rendered_arms.join(" | ")
             )
         }
@@ -5561,7 +7000,14 @@ fn render_antt_expr(
                 .map(|(k, fe)| {
                     format!(
                         "{k} = {}",
-                        render_antt_expr(fe, rec_map, fn_ret_map, var_tys, has_fold_range_def)
+                        render_antt_expr(
+                            fe,
+                            rec_map,
+                            fn_ret_map,
+                            var_tys,
+                            has_fold_range_def,
+                            word_max
+                        )
                     )
                 })
                 .collect::<Vec<_>>()
@@ -5569,7 +7015,14 @@ fn render_antt_expr(
             if let Some(b) = base {
                 format!(
                     "(record {} {{ {fs} }})",
-                    render_antt_expr(b, rec_map, fn_ret_map, var_tys, has_fold_range_def)
+                    render_antt_expr(
+                        b,
+                        rec_map,
+                        fn_ret_map,
+                        var_tys,
+                        has_fold_range_def,
+                        word_max
+                    )
                 )
             } else {
                 format!("(record {{ {fs} }})")
@@ -5589,18 +7042,45 @@ fn render_antt_expr(
             if has_fold_range_def {
                 format!(
                     "(fold_range {} {} (λ {acc_var} {idx_var}. {}))",
-                    render_antt_expr(count, rec_map, fn_ret_map, var_tys, true),
-                    render_antt_expr(init, rec_map, fn_ret_map, var_tys, true),
-                    render_antt_expr(step, rec_map, fn_ret_map, &next, true)
+                    render_antt_expr(count, rec_map, fn_ret_map, var_tys, true, word_max),
+                    render_antt_expr(init, rec_map, fn_ret_map, var_tys, true, word_max),
+                    render_antt_expr(step, rec_map, fn_ret_map, &next, true, word_max)
                 )
             } else {
                 format!(
                     "(elim {} [ zero ↦ {} | suc ({idx_var} → {acc_var}) ↦ {} ])",
-                    render_antt_expr(count, rec_map, fn_ret_map, var_tys, false),
-                    render_antt_expr(init, rec_map, fn_ret_map, var_tys, false),
-                    render_antt_expr(step, rec_map, fn_ret_map, &next, false)
+                    render_antt_expr(count, rec_map, fn_ret_map, var_tys, false, word_max),
+                    render_antt_expr(init, rec_map, fn_ret_map, var_tys, false, word_max),
+                    render_antt_expr(step, rec_map, fn_ret_map, &next, false, word_max)
                 )
             }
+        }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            let mut next = var_tys.clone();
+            next.insert(idx_var.clone(), IrType::Nat);
+            format!(
+                "(tabulate_range {} (λ {idx_var}. {}))",
+                render_antt_expr(
+                    count,
+                    rec_map,
+                    fn_ret_map,
+                    var_tys,
+                    has_fold_range_def,
+                    word_max
+                ),
+                render_antt_expr(
+                    body,
+                    rec_map,
+                    fn_ret_map,
+                    &next,
+                    has_fold_range_def,
+                    word_max
+                )
+            )
         }
         IrExpr::Call(fnm, args) => {
             if args.is_empty() {
@@ -5608,7 +7088,16 @@ fn render_antt_expr(
             } else {
                 let a = args
                     .iter()
-                    .map(|x| render_antt_expr(x, rec_map, fn_ret_map, var_tys, has_fold_range_def))
+                    .map(|x| {
+                        render_antt_expr(
+                            x,
+                            rec_map,
+                            fn_ret_map,
+                            var_tys,
+                            has_fold_range_def,
+                            word_max,
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!("({fnm} {a})")
@@ -5655,8 +7144,14 @@ fn build_wb_module_with_minimal_imports(theorems_src: &str, ir: &IrModule) -> St
         ));
     }
 
-    if contains_antt_ident(theorems_src, "bit_laws") {
-        header.push_str("from native.Bits use bit_laws\n");
+    let mut bits_syms = Vec::new();
+    for sym in ["bit_laws", "bit_or-lt-two-pow", "bit_xor-lt-two-pow"] {
+        if contains_antt_ident(theorems_src, sym) {
+            bits_syms.push(sym);
+        }
+    }
+    if !bits_syms.is_empty() {
+        header.push_str(&format!("from native.Bits use {}\n", bits_syms.join(", ")));
     }
 
     let mut nbool_syms = Vec::new();
@@ -5753,6 +7248,12 @@ fn build_wb_module_with_minimal_imports(theorems_src: &str, ir: &IrModule) -> St
             .entry(ir.impl_mod.clone())
             .or_default()
             .insert("fold_range".to_string());
+    }
+    if contains_antt_ident(theorems_src, "tabulate_range") {
+        proj_imports
+            .entry(ir.impl_mod.clone())
+            .or_default()
+            .insert("tabulate_range".to_string());
     }
     for (mod_name, syms) in proj_imports {
         let list: Vec<String> = syms.into_iter().collect();

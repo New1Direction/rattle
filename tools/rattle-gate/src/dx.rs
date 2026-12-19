@@ -30,6 +30,7 @@ enum TemplateKind {
     Codec,
     Loop,
     SliceMetal,
+    Cargo,
 }
 
 impl TemplateKind {
@@ -39,6 +40,7 @@ impl TemplateKind {
             "codec" | "option" | "parser" => Some(Self::Codec),
             "loop" | "fold" | "bounded-loop" => Some(Self::Loop),
             "slice-metal" | "slice" | "metal" | "gpu" => Some(Self::SliceMetal),
+            "cargo" | "rust-cargo" | "crate" => Some(Self::Cargo),
             _ => None,
         }
     }
@@ -49,6 +51,7 @@ impl TemplateKind {
             Self::Codec => "codec",
             Self::Loop => "loop",
             Self::SliceMetal => "slice-metal",
+            Self::Cargo => "cargo",
         }
     }
 }
@@ -108,7 +111,7 @@ pub(crate) fn cmd_new(args: &[String], is_init: bool) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: rattle-gate {} [--template minimal|codec|loop|slice-metal] [--no-lock] [--force] {}",
+                    "usage: rattle-gate {} [--template minimal|codec|loop|slice-metal|cargo] [--no-lock] [--force] {}",
                     if is_init { "init" } else { "new" },
                     if is_init { "[DIR]" } else { "<DIR>" }
                 );
@@ -125,17 +128,22 @@ pub(crate) fn cmd_new(args: &[String], is_init: bool) -> ExitCode {
                 println!(
                     "  slice-metal  Zero-OOB `List ℕ` slice & bitwise GPU compute kernel (Rust/C11/Metal)"
                 );
+                println!(
+                    "  cargo        Ready-to-run Rust Cargo crate (`build.rs` + `verified/` + `cargo test`)"
+                );
                 return ExitCode::SUCCESS;
             }
             "--template" | "-t" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("rattle-gate: `--template` expects `minimal|codec|loop|slice-metal`");
+                    eprintln!(
+                        "rattle-gate: `--template` expects `minimal|codec|loop|slice-metal|cargo`"
+                    );
                     return ExitCode::from(2);
                 }
                 let Some(tk) = TemplateKind::parse(&args[i]) else {
                     eprintln!(
-                        "rattle-gate: unknown template `{}` (expected `minimal|codec|loop|slice-metal`)",
+                        "rattle-gate: unknown template `{}` (expected `minimal|codec|loop|slice-metal|cargo`)",
                         args[i]
                     );
                     return ExitCode::from(2);
@@ -195,6 +203,22 @@ pub(crate) fn cmd_new(args: &[String], is_init: bool) -> ExitCode {
         }
     };
 
+    let abs_dir_pre = if target_dir.exists() {
+        fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone())
+    } else {
+        target_dir.clone()
+    };
+    let dir_base = abs_dir_pre
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("verified_app")
+        .to_string();
+    let mod_name = sanitize_antt_mod_name(&dir_base);
+
+    if template == TemplateKind::Cargo {
+        return scaffold_cargo_crate(&target_dir, &dir_base, &mod_name, &tools, run_lock, is_init);
+    }
+
     if let Err(e) = fs::create_dir_all(target_dir.join("src")) {
         eprintln!(
             "rattle-gate: failed to create `{}`: {e}",
@@ -203,13 +227,6 @@ pub(crate) fn cmd_new(args: &[String], is_init: bool) -> ExitCode {
         return ExitCode::from(2);
     }
     let _ = fs::create_dir_all(target_dir.join(".github/workflows"));
-
-    let abs_dir = fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
-    let dir_base = abs_dir
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or("verified_app");
-    let mod_name = sanitize_antt_mod_name(dir_base);
 
     let pjson = format!(
         "{{\n  \"name\": \"{mod_name}\",\n  \"mounts\": {{\n    \"std\": \".antt-stdlib/lib\",\n    \"native\": \".antt-stdlib/lib/native\"\n  }},\n  \"native-extensions\": [\"nat\"]\n}}\n"
@@ -243,7 +260,7 @@ pub(crate) fn cmd_new(args: &[String], is_init: bool) -> ExitCode {
 
     let ci_yml = "name: Verify & Extract with Rattle Gate\n\n\
 on:\n  push:\n  pull_request:\n\n\
-jobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: New1Direction/rattle@v0.5.0\n        with:\n          target: .\n          locked: \"true\"\n          extract-target: c\n          word-bits: \"32\"\n          prove-word-bounds: \"true\"\n          max-input: \"65535\"\n          verify-fuzz: \"25\"\n";
+jobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: New1Direction/rattle@v0.6.0\n        with:\n          target: .\n          locked: \"true\"\n          extract-target: c\n          word-bits: \"32\"\n          prove-word-bounds: \"true\"\n          max-input: \"65535\"\n          verify-fuzz: \"25\"\n";
     let _ = fs::write(target_dir.join(".github/workflows/verify.yml"), ci_yml);
 
     let readme = format!(
@@ -516,7 +533,7 @@ verify_fuzz = 25
             );
             (spec, imp, proof, manifest)
         }
-        TemplateKind::SliceMetal => {
+        TemplateKind::SliceMetal | TemplateKind::Cargo => {
             let spec = "\
 from Prim.Native.Nat use ℕ, ◌≤◌
 
@@ -590,6 +607,313 @@ verify_fuzz = 25
     }
 }
 
+fn scaffold_cargo_crate(
+    target_dir: &Path,
+    dir_base: &str,
+    mod_name: &str,
+    tools: &crate::ToolPaths,
+    run_lock: bool,
+    is_init: bool,
+) -> ExitCode {
+    let verified_dir = target_dir.join("verified");
+    if let Err(e) = fs::create_dir_all(verified_dir.join("src")) {
+        eprintln!(
+            "rattle-gate: failed to create `{}`: {e}",
+            verified_dir.display()
+        );
+        return ExitCode::from(2);
+    }
+    let _ = fs::create_dir_all(target_dir.join("src"));
+    let _ = fs::create_dir_all(target_dir.join(".github/workflows"));
+
+    let pjson = format!(
+        "{{\n  \"name\": \"{mod_name}\",\n  \"mounts\": {{\n    \"std\": \".antt-stdlib/lib\",\n    \"native\": \".antt-stdlib/lib/native\"\n  }},\n  \"native-extensions\": [\"nat\"]\n}}\n"
+    );
+    let _ = fs::write(verified_dir.join("antt-project.json"), pjson);
+    ensure_local_stdlib_link(&verified_dir, tools.antt_root.as_deref());
+
+    let _ = fs::write(
+        target_dir.join(".gitignore"),
+        "verified/.antt-stdlib\nverified/.antt-cache/\nverified/build/\ntarget/\n",
+    );
+    let _ = fs::write(
+        verified_dir.join("src/Lib.antt"),
+        "pub mod Spec\npub mod Impl\npub mod Proof\n",
+    );
+
+    let spec_src = "\
+from Prim.Native.Nat use ℕ, ◌≤◌
+
+abbrev pub InBand : ℕ → ℕ → ℕ → Type 0
+InBand lo hi y = (lo ≤ y) × (y ≤ hi)
+";
+    let impl_src = "\
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use leb, ltb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+unfoldable pub tabulate_range : ℕ → (ℕ → ℕ) → List ℕ
+tabulate_range zero f = []
+tabulate_range (suc k) f = tabulate_range k f ++ [ f k ]
+
+unfoldable pub clamp_band : ℕ → ℕ → ℕ → ℕ
+clamp_band x lo hi =
+  cond (ltb x lo) lo (cond (leb x hi) x hi)
+
+unfoldable pub safe_midpoint : ℕ → ℕ → ℕ
+safe_midpoint lo hi = lo + (hi - lo) / 2
+
+unfoldable pub clamp_slice_to_cap : List ℕ → ℕ → List ℕ
+clamp_slice_to_cap xs cap =
+  tabulate_range (length xs) (λ i.
+    let v = get_or xs i 0 in
+    cond (leb v cap) v cap)
+";
+    let proof_src = format!(
+        "\
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from {mod_name}.Impl use clamp_band, clamp_slice_to_cap, safe_midpoint, tabulate_range
+from {mod_name}.Spec use InBand
+
+pub clamp_band_spec : (x lo hi : ℕ) → lo ≤ hi
+  → InBand lo hi (clamp_band x lo hi)
+    × (clamp_band 3 10 20 ≡ 10)
+    × (clamp_band 15 10 20 ≡ 15)
+    × (clamp_band 25 10 20 ≡ 20)
+unfolding clamp_band
+clamp_band_spec x lo hi h = ((grind, grind), refl, refl, refl)
+
+pub safe_midpoint_spec : (lo hi : ℕ) → lo ≤ hi
+  → InBand lo hi (safe_midpoint lo hi)
+    × (safe_midpoint 10 20 ≡ 15)
+    × (safe_midpoint 1 2 ≡ 1)
+unfolding safe_midpoint
+safe_midpoint_spec lo hi h = ((omega, omega), refl, refl)
+
+pub clamp_slice_to_cap_spec :
+    (clamp_slice_to_cap [ 5, 18, 9 ] 10 ≡ [ 5, 10, 9 ])
+    × (clamp_slice_to_cap [] 10 ≡ [])
+unfolding clamp_slice_to_cap tabulate_range
+clamp_slice_to_cap_spec = (refl, refl)
+
+unfoldable pub liveness_check : Bool
+unfolding clamp_band safe_midpoint
+liveness_check = eqb (clamp_band 14 10 20) 14 && eqb (safe_midpoint 100 200) 150
+"
+    );
+    let manifest_src = format!(
+        "\
+spec_file = src/Spec.antt
+impl_file = src/Impl.antt
+proof_file = src/Proof.antt
+
+theorem = {mod_name}.Proof.clamp_band_spec
+theorem = {mod_name}.Proof.safe_midpoint_spec
+theorem = {mod_name}.Proof.clamp_slice_to_cap_spec
+
+liveness = src/Proof.antt | liveness_check | true
+
+extract_targets = rust
+word_bits = 32
+prove_word_bounds = true
+max_input = 1000000
+verify_fuzz = 20
+"
+    );
+    let _ = fs::write(verified_dir.join("src/Spec.antt"), spec_src);
+    let _ = fs::write(verified_dir.join("src/Impl.antt"), impl_src);
+    let _ = fs::write(verified_dir.join("src/Proof.antt"), proof_src);
+    let _ = fs::write(verified_dir.join("gate.manifest"), manifest_src);
+
+    let cargo_pkg = mod_name.replace('_', "-");
+    let cargo_toml = format!(
+        "[package]\nname = \"{cargo_pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
+    );
+    let _ = fs::write(target_dir.join("Cargo.toml"), cargo_toml);
+
+    let rg_fallback = env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let build_rs = format!(
+        r#"use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn find_rattle_gate() -> PathBuf {{
+    if let Ok(explicit) = env::var("RATTLE_GATE_BIN") {{
+        let p = PathBuf::from(explicit);
+        if p.is_file() {{
+            return p;
+        }}
+    }}
+    if Command::new("rattle-gate")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {{
+        return PathBuf::from("rattle-gate");
+    }}
+    if let Ok(home) = env::var("HOME") {{
+        let local = PathBuf::from(home).join(".local/bin/rattle-gate");
+        if local.is_file() {{
+            return local;
+        }}
+    }}
+    let fallback = PathBuf::from("{}");
+    if fallback.is_file() {{
+        return fallback;
+    }}
+    panic!("`rattle-gate` not found on PATH or ~/.local/bin (install New1Direction/rattle first)");
+}}
+
+fn main() {{
+    for rel in [
+        "verified/antt-project.json",
+        "verified/gate.manifest",
+        "verified/gate.lock",
+        "verified/src/Lib.antt",
+        "verified/src/Spec.antt",
+        "verified/src/Impl.antt",
+        "verified/src/Proof.antt",
+    ] {{
+        println!("cargo:rerun-if-changed={{rel}}");
+    }}
+
+    let rg = find_rattle_gate();
+    let chk = Command::new(&rg)
+        .args(["check", "--locked", "verified"])
+        .output()
+        .expect("failed to invoke `rattle-gate check`");
+    if !chk.status.success() {{
+        panic!(
+            "`rattle-gate check --locked verified` failed:\n{{}}\n{{}}",
+            String::from_utf8_lossy(&chk.stdout),
+            String::from_utf8_lossy(&chk.stderr)
+        );
+    }}
+
+    let out_rs = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("verified.rs");
+    let ext = Command::new(&rg)
+        .args([
+            "extract",
+            "--skip-check",
+            "--target",
+            "rust",
+            "--word-bits",
+            "32",
+            "--prove-word-bounds",
+            "--max-input",
+            "1000000",
+        ])
+        .arg("--out")
+        .arg(&out_rs)
+        .arg("verified")
+        .output()
+        .expect("failed to invoke `rattle-gate extract`");
+    if !ext.status.success() {{
+        panic!(
+            "`rattle-gate extract` failed:\n{{}}\n{{}}",
+            String::from_utf8_lossy(&ext.stdout),
+            String::from_utf8_lossy(&ext.stderr)
+        );
+    }}
+}}
+"#,
+        json_escape(&rg_fallback)
+    );
+    let _ = fs::write(target_dir.join("build.rs"), build_rs);
+
+    let lib_rs = r#"#![forbid(unsafe_code)]
+
+//! Dual-kernel AnTT verified functions extracted at `cargo build` time via `rattle-gate`.
+
+include!(concat!(env!("OUT_DIR"), "/verified.rs"));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_clamp_and_midpoint() {
+        assert_eq!(clamp_band(3, 10, 20), 10);
+        assert_eq!(clamp_band(15, 10, 20), 15);
+        assert_eq!(clamp_band(25, 10, 20), 20);
+        assert_eq!(safe_midpoint(100, 200), 150);
+    }
+
+    #[test]
+    fn verified_zero_oob_slice_output_buffer() {
+        let mut out = [0u32; 4];
+        let n = clamp_slice_to_cap(&[5, 18, 9, 42], 10, &mut out);
+        assert_eq!(n, 4);
+        assert_eq!(out, [5, 10, 9, 10]);
+    }
+}
+"#;
+    let _ = fs::write(target_dir.join("src/lib.rs"), lib_rs);
+
+    let rg_cmd = if rg_fallback.is_empty() {
+        "rattle-gate".to_string()
+    } else {
+        rg_fallback
+    };
+    let mcp_json = format!(
+        "{{\n  \"mcpServers\": {{\n    \"rattle-gate\": {{\n      \"command\": \"{}\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}\n",
+        json_escape(&rg_cmd)
+    );
+    let _ = fs::write(target_dir.join(".mcp.json"), mcp_json);
+
+    let ci_yml = "name: Verify & Test Cargo Crate with Rattle Gate\n\n\
+on:\n  push:\n  pull_request:\n\n\
+jobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: dtolnay/rust-toolchain@stable\n      - uses: New1Direction/rattle@v0.6.0\n        with:\n          target: verified\n          locked: \"true\"\n      - run: cargo test\n";
+    let _ = fs::write(target_dir.join(".github/workflows/verify.yml"), ci_yml);
+
+    let readme = format!(
+        "# `{dir_base}` (Rust Cargo Crate Verified with `rattle-gate`)\n\n\
+         Generated with `rattle-gate new --template cargo`.\n\n\
+         ## Commands\n\n\
+         ```sh\n\
+         cargo test                         # verifies gate.lock, proves zero overflow/OOB, extracts Safe Rust & runs tests\n\
+         rattle-gate watch verified         # live sub-second ?hole goals & adversary feedback on save\n\
+         rattle-gate lock verified          # re-pin verified/gate.lock after intentionally editing verified/src/Spec.antt\n\
+         ```\n"
+    );
+    let _ = fs::write(target_dir.join("README.md"), readme);
+
+    if run_lock {
+        let lock_code = cmd_lock(&[verified_dir.to_string_lossy().to_string()]);
+        if lock_code != ExitCode::SUCCESS {
+            return lock_code;
+        }
+    }
+
+    println!(
+        "CREATED  {}  (Cargo crate `{cargo_pkg}`, verified module: `{mod_name}`{})",
+        target_dir.display(),
+        if run_lock {
+            ", locked: verified/gate.lock"
+        } else {
+            ""
+        }
+    );
+    println!("  Next steps:");
+    if !is_init {
+        println!("    cd {}", target_dir.display());
+    }
+    println!(
+        "    cargo test                 # 6-gate check + proved Safe Rust extraction + unit tests"
+    );
+    println!("    rattle-gate watch verified # live incremental ?hole goals & hints on save");
+    ExitCode::SUCCESS
+}
+
 // ============================================================================
 // `rattle-gate build`: One-command check + prove-word-bounds + multi-target extract
 // ============================================================================
@@ -609,7 +933,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: rattle-gate build [--target rust,c,metal] [--out-dir DIR] [--word-bits 32|64] [--max-input M] [--verify-fuzz N] [--unlocked] [PROJECT_DIR]"
+                    "usage: rattle-gate build [--target rust,c,metal,python] [--out-dir DIR] [--word-bits 32|64] [--max-input M] [--verify-fuzz N] [--unlocked] [PROJECT_DIR]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -617,7 +941,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 i += 1;
                 if i >= args.len() {
                     eprintln!(
-                        "rattle-gate build: `--target` expects comma-separated `rust,c,metal`"
+                        "rattle-gate build: `--target` expects comma-separated `rust,c,metal,python`"
                     );
                     return ExitCode::from(2);
                 }
@@ -775,6 +1099,10 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
+    let has_python3 = Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
 
     let mut written: Vec<(String, PathBuf)> = Vec::new();
     for tgt in &targets {
@@ -782,9 +1110,10 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             "rust" | "rs" => "rs",
             "c" | "c11" | "h" => "h",
             "metal" | "msl" => "metal",
+            "python" | "py" => "py",
             other => {
                 eprintln!(
-                    "rattle-gate build: unknown target `{other}` (expected `rust`, `c`, or `metal`)"
+                    "rattle-gate build: unknown target `{other}` (expected `rust`, `c`, `metal`, or `python`)"
                 );
                 return ExitCode::from(2);
             }
@@ -799,6 +1128,11 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         } else if (ext_suffix == "h" || ext_suffix == "metal") && !has_cc {
             println!(
                 "  [note] `cc` not found on PATH; emitting `{stem}.{ext_suffix}` without host C fuzz binary"
+            );
+            0
+        } else if ext_suffix == "py" && (!has_cc || !has_python3) {
+            println!(
+                "  [note] `cc` or `python3` not found on PATH; emitting `{stem}.py` without Python fuzz run"
             );
             0
         } else {
@@ -845,6 +1179,10 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             "metal" => format!(
                 "Metal: #include \"{}\" // includes standalone `*_kernel` shaders if slices are used",
                 path.display()
+            ),
+            "py" => format!(
+                "Python: import {stem}  # PYTHONPATH=\"{}\"",
+                path.parent().unwrap_or_else(|| Path::new(".")).display()
             ),
             _ => path.display().to_string(),
         };

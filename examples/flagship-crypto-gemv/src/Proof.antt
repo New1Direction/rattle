@@ -1,0 +1,81 @@
+from Prim.Native.Nat use bit_and, bit_xor, min, suc, zero, ℕ, ◌/◌, ◌^◌, ◌≤◌
+from native.Bits use bit_laws, bit_xor-lt-two-pow
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from flagship_crypto_gemv.Impl use
+    chacha20_block, crc32_ieee, fold_range, q8_gemv_rows, tabulate_range
+from flagship_crypto_gemv.Spec use
+    IsU32, crc32_ascii_1_to_9, crc32_expected_check, gemv_demo_expected, gemv_demo_weights,
+    gemv_demo_x, rfc8439_counter, rfc8439_expected_block, rfc8439_key, rfc8439_nonce
+
+-- 1. ChaCha20 20-round block matches official IETF RFC-8439 §2.3.2 test vector
+--    and safely rejects short key/nonce buffers with `[]`.
+pub chacha20_rfc8439_spec :
+    (chacha20_block rfc8439_key rfc8439_counter rfc8439_nonce ≡ rfc8439_expected_block)
+    × (chacha20_block [ 1, 2, 3 ] 1 rfc8439_nonce ≡ [])
+    × (chacha20_block rfc8439_key 1 [ 1 ] ≡ [])
+unfolding chacha20_block fold_range tabulate_range
+chacha20_rfc8439_spec = (refl, refl, refl)
+
+-- Helper: `fold_range` preserves any numeric invariant `P c = (c ≤ 0xFFFFFFFF)`
+fold_u32_inv : (k init : ℕ) (step : ℕ → ℕ → ℕ)
+  → init ≤ 0xFFFFFFFF
+  → ((acc i : ℕ) → acc ≤ 0xFFFFFFFF → step acc i ≤ 0xFFFFFFFF)
+  → fold_range k init step ≤ 0xFFFFFFFF
+unfolding fold_range
+fold_u32_inv zero init step h0 hs = h0
+fold_u32_inv (suc k) init step h0 hs =
+  hs (fold_range k init step) k (fold_u32_inv k init step h0 hs)
+
+crc_bit_u32 : (c : ℕ) → c ≤ 0xFFFFFFFF
+  → cond (eqb (bit_and c 1) 1) (bit_xor (c / (2 ^ 1)) 0xEDB88320) (c / (2 ^ 1)) ≤ 0xFFFFFFFF
+crc_bit_u32 c hc = grind (bit_laws, bit_xor-lt-two-pow 32)
+
+-- 2. IEEE 802.3 CRC-32 universal 32-bit range soundness for ALL slices & lengths
+--    plus official `"123456789"` -> `0xCBF43926` check value and empty-slice identity.
+pub crc32_ieee_spec : (bytes : List ℕ) (n : ℕ)
+  → IsU32 (crc32_ieee bytes n)
+    × (crc32_ieee crc32_ascii_1_to_9 9 ≡ crc32_expected_check)
+    × (crc32_ieee [] 0 ≡ 0)
+unfolding crc32_ieee fold_range
+crc32_ieee_spec bytes n =
+  let lim = min n (length bytes) in
+  let hloop : fold_range lim 0xFFFFFFFF
+        (λ crc i.
+          let b = bit_and (get_or bytes i 0) 0xFF in
+          fold_range 8 (bit_xor crc b)
+            (λ c _. cond (eqb (bit_and c 1) 1) (bit_xor (c / (2 ^ 1)) 0xEDB88320) (c / (2 ^ 1))))
+        ≤ 0xFFFFFFFF =
+    fold_u32_inv lim 0xFFFFFFFF
+      (λ crc i.
+        let b = bit_and (get_or bytes i 0) 0xFF in
+        fold_range 8 (bit_xor crc b)
+          (λ c _. cond (eqb (bit_and c 1) 1) (bit_xor (c / (2 ^ 1)) 0xEDB88320) (c / (2 ^ 1))))
+      omega
+      (λ crc i hcrc.
+        let hb : bit_xor crc (bit_and (get_or bytes i 0) 0xFF) ≤ 0xFFFFFFFF =
+          grind (bit_laws, bit_xor-lt-two-pow 32) in
+        fold_u32_inv 8 (bit_xor crc (bit_and (get_or bytes i 0) 0xFF))
+          (λ c _. cond (eqb (bit_and c 1) 1) (bit_xor (c / (2 ^ 1)) 0xEDB88320) (c / (2 ^ 1)))
+          hb
+          (λ c _ hc. crc_bit_u32 c hc)) in
+  (grind (bit_laws, bit_xor-lt-two-pow 32, hloop), refl, refl)
+
+-- 3. Multi-thread Q8 Row-GEMV exact 3×4 matrix-vector evaluation and OOB guard
+pub q8_gemv_rows_spec :
+    (q8_gemv_rows gemv_demo_weights gemv_demo_x 3 4 ≡ gemv_demo_expected)
+    × (q8_gemv_rows [ 1, 2 ] [ 5, 6, 7, 8 ] 3 4 ≡ [])
+    × (q8_gemv_rows gemv_demo_weights [ 5 ] 3 4 ≡ [])
+unfolding q8_gemv_rows fold_range tabulate_range
+q8_gemv_rows_spec = (refl, refl, refl)
+
+-- Concrete liveness witness covering all 3 flagship workloads
+unfoldable pub liveness_check : Bool
+unfolding chacha20_block crc32_ieee q8_gemv_rows fold_range tabulate_range
+liveness_check =
+  eqb (length (chacha20_block rfc8439_key rfc8439_counter rfc8439_nonce)) 16
+  && eqb (crc32_ieee crc32_ascii_1_to_9 9) crc32_expected_check
+  && eqb (get_or (q8_gemv_rows gemv_demo_weights gemv_demo_x 3 4) 2 0) 2683

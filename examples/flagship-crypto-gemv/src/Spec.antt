@@ -1,0 +1,92 @@
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.List use List, [], ◌∷◌
+
+-- 4-word ChaCha20 quarter-round tuple
+pub record Qr4 : Type 0 where
+  pub a : ℕ
+  pub b : ℕ
+  pub c : ℕ
+  pub d : ℕ
+
+-- 512-bit (16 × 32-bit word) IETF RFC-8439 ChaCha20 internal state
+pub record ChaChaState : Type 0 where
+  pub s0 : ℕ
+  pub s1 : ℕ
+  pub s2 : ℕ
+  pub s3 : ℕ
+  pub s4 : ℕ
+  pub s5 : ℕ
+  pub s6 : ℕ
+  pub s7 : ℕ
+  pub s8 : ℕ
+  pub s9 : ℕ
+  pub s10 : ℕ
+  pub s11 : ℕ
+  pub s12 : ℕ
+  pub s13 : ℕ
+  pub s14 : ℕ
+  pub s15 : ℕ
+
+-- 32-bit unsigned machine word predicate
+abbrev pub IsU32 : ℕ → Type 0
+IsU32 w = w ≤ 0xFFFFFFFF
+
+-- Official IETF RFC-8439 §2.3.2 ChaCha20 Block Function Test Vector
+abbrev pub rfc8439_key : List ℕ
+rfc8439_key =
+    [ 0x03020100
+    , 0x07060504
+    , 0x0b0a0908
+    , 0x0f0e0d0c
+    , 0x13121110
+    , 0x17161514
+    , 0x1b1a1918
+    , 0x1f1e1d1c
+    ]
+
+abbrev pub rfc8439_counter : ℕ
+rfc8439_counter = 1
+
+abbrev pub rfc8439_nonce : List ℕ
+rfc8439_nonce = [ 0x09000000, 0x4a000000, 0x00000000 ]
+
+abbrev pub rfc8439_expected_block : List ℕ
+rfc8439_expected_block =
+    [ 0xe4e7f110
+    , 0x15593bd1
+    , 0x1fdd0f50
+    , 0xc47120a3
+    , 0xc7f4d1c7
+    , 0x0368c033
+    , 0x9aaa2204
+    , 0x4e6cd4c3
+    , 0x466482d2
+    , 0x09aa9f07
+    , 0x05d7c214
+    , 0xa2028bd9
+    , 0xd19c12b5
+    , 0xb94e16de
+    , 0xe883d0cb
+    , 0x4e3c50a2
+    ]
+
+-- Official IEEE 802.3 CRC-32 ("123456789" -> 0xCBF43926) check vector
+abbrev pub crc32_ascii_1_to_9 : List ℕ
+crc32_ascii_1_to_9 = [ 49, 50, 51, 52, 53, 54, 55, 56, 57 ]
+
+abbrev pub crc32_expected_check : ℕ
+crc32_expected_check = 0xCBF43926
+
+-- 3 × 4 Q8 quantized matrix-vector multiply reference vector
+abbrev pub gemv_demo_weights : List ℕ
+gemv_demo_weights =
+    [ 1, 2, 3, 4
+    , 10, 20, 30, 40
+    , 255, 0, 128, 64
+    ]
+
+abbrev pub gemv_demo_x : List ℕ
+gemv_demo_x = [ 5, 6, 7, 8 ]
+
+abbrev pub gemv_demo_expected : List ℕ
+gemv_demo_expected = [ 70, 700, 2683 ]

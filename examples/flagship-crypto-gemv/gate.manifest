@@ -1,0 +1,19 @@
+spec_file = src/Spec.antt
+impl_file = src/Impl.antt
+proof_file = src/Proof.antt
+
+theorem = flagship_crypto_gemv.Proof.chacha20_rfc8439_spec
+theorem = flagship_crypto_gemv.Proof.crc32_ieee_spec
+theorem = flagship_crypto_gemv.Proof.q8_gemv_rows_spec
+
+liveness = src/Proof.antt | liveness_check | true
+
+extract_targets = rust, c, metal, python
+word_bits = 32
+prove_word_bounds = true
+max_input = 2097152
+param_bound = chacha20_block.key | 4294967295
+param_bound = chacha20_block.counter | 4294967295
+param_bound = chacha20_block.nonce | 4294967295
+param_bound = crc32_ieee.bytes | 255
+verify_fuzz = 16

@@ -1,12 +1,12 @@
-name: Publish Prebuilt Toolchain Release (v0.5.0+)
+name: Publish Prebuilt Toolchain Release (v0.6.0+)
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.5.0)"
+        description: "Release tag to publish (e.g. v0.6.0)"
         required: true
-        default: "v0.5.0"
+        default: "v0.6.0"
       base_tag:
         description: "Base release tag providing unchanged antt / antt-core / Stage-5 rattle binaries"
         required: false
@@ -116,6 +116,6 @@ jobs:
             gh release upload "${TAG}" rattle-${TAG}-*.tar.gz SHA256SUMS.txt --clobber
           else
             gh release create "${TAG}" rattle-${TAG}-*.tar.gz SHA256SUMS.txt \
-              --title "${TAG} — One-Command Developer Experience (new, build, ASCII fmt, watch, explain, mcp-config & VS Code Extension)" \
-              --notes "Prebuilt native \`aarch64-apple-darwin\` and \`x86_64-unknown-linux\` archives shipping \`antt\`, \`antt-core --kernel proved\`, \`rattle-gate 0.5.0\` (\`new\`/\`init\` templates, one-command \`build\`, ASCII-to-Unicode \`fmt\`, sub-second live \`watch\`, beginner/LLM fix hints & \`explain\`, \`mcp-config\`, VS Code/Cursor \`.antt\` extension, and elaborated \`.core.antt\` Rust/C11/Metal extraction), and Stage-5 \`-O3\` \`rattle\`."
+              --title "${TAG} — Flagship ChaCha20/CRC-32/GEMV, Multi-Thread Metal Grids, Python ctypes & Cargo Integration" \
+              --notes "Prebuilt native \`aarch64-apple-darwin\` and \`x86_64-unknown-linux\` archives shipping \`antt\`, \`antt-core --kernel proved\`, \`rattle-gate 0.6.0\` (zero-OOB \`tabulate_range\` output buffers & multi-thread Apple Metal GPU grids, 32/64-bit wrapping ARX ops, indexed linear loop invariants & per-parameter bounds, \`--target python\` \`-O3\` \`ctypes\`/NumPy extraction, \`rattle-gate new --template cargo\`, and flagship RFC-8439 ChaCha20 / IEEE CRC-32 / Q8 Row-GEMV suite), and Stage-5 \`-O3\` \`rattle\`."
           fi

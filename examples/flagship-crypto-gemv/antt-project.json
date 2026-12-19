@@ -1,0 +1,8 @@
+{
+  "name": "flagship_crypto_gemv",
+  "mounts": {
+    "std": "../../antt/lib",
+    "native": "../../antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

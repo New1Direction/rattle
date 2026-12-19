@@ -15,7 +15,7 @@ trap 'rm -rf "$WORK"' EXIT
 # Export ANTT_ROOT if running against an uninstalled repo checkout so `/tmp` tests resolve stdlib cleanly
 export ANTT_ROOT="${ANTT_ROOT:-$ROOT_DIR/antt}"
 
-echo "[1/5] Standalone rattle-gate new + rattle-gate build across all 4 templates (outside monorepo)"
+echo "[1/6] Standalone rattle-gate new + rattle-gate build across all 5 templates (outside monorepo)"
 (
   cd "$WORK"
   "$RG_BIN" new t-min --template minimal
@@ -41,9 +41,17 @@ echo "[1/5] Standalone rattle-gate new + rattle-gate build across all 4 template
   test -f t-slice/build/t_slice.h
   test -f t-slice/build/t_slice.metal
   grep -q 'kernel void slice_byte_mul_at_kernel(' t-slice/build/t_slice.metal
+
+  "$RG_BIN" new t-cargo --template cargo
+  test -f t-cargo/Cargo.toml
+  test -f t-cargo/build.rs
+  test -f t-cargo/verified/gate.lock
+  if command -v cargo >/dev/null 2>&1; then
+    (cd t-cargo && CARGO_INCREMENTAL=0 cargo test && rm -rf target)
+  fi
 )
 
-echo "[2/5] Portable .antt-stdlib auto-healing + rattle-gate watch --once + raw antt check"
+echo "[2/6] Portable .antt-stdlib auto-healing + rattle-gate watch --once + raw antt check"
 (
   cd "$WORK/t-min"
   rm -f .antt-stdlib
@@ -52,7 +60,7 @@ echo "[2/5] Portable .antt-stdlib auto-healing + rattle-gate watch --once + raw 
   "$ANTT_BIN" check src
 )
 
-echo "[3/5] ASCII-to-Unicode rattle-gate fmt & --check"
+echo "[3/6] ASCII-to-Unicode rattle-gate fmt & --check"
 (
   cd "$WORK/t-min"
   cat > src/AsciiDemo.antt <<'EOF'
@@ -86,7 +94,7 @@ EOF
   rm -f src/AsciiDemo.antt
 )
 
-echo "[4/5] Beginner error hints & rattle-gate explain"
+echo "[4/6] Beginner error hints & rattle-gate explain"
 (
   cd "$WORK/t-min"
   cp src/Proof.antt src/Proof.antt.bak
@@ -102,7 +110,7 @@ echo "[4/5] Beginner error hints & rattle-gate explain"
   "$RG_BIN" explain SLICE_OOB_UNPROVED | grep -q 'Worked Fix:'
 )
 
-echo "[5/5] rattle-gate mcp-config --client all --write"
+echo "[5/6] rattle-gate mcp-config --client all --write"
 (
   cd "$WORK/t-min"
   "$RG_BIN" mcp-config --client all --write .
@@ -115,4 +123,21 @@ for p in [".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json"]:
 '
 )
 
-echo "PASS  dx_smoke (4 starter templates + portable .antt-stdlib + watch + ASCII fmt + hints/explain + MCP config)"
+echo "[6/6] rattle-gate extract --target python (-O3 shared library + ctypes wrapper & differential fuzz)"
+(
+  cd "$WORK"
+  "$RG_BIN" extract t-min \
+    --target python \
+    --word-bits 32 \
+    --prove-word-bounds \
+    --max-input 65535 \
+    --verify-fuzz 10 \
+    --out t-min/build/t_min_py.py
+  PYTHONPATH="t-min/build" python3 -c '
+import t_min_py as m
+assert m.clamp_band(25, 10, 20) == 20
+assert m.safe_midpoint(10, 20) == 15
+'
+)
+
+echo "PASS  dx_smoke (5 starter templates + cargo test + python ctypes + portable .antt-stdlib + watch + ASCII fmt + hints/explain + MCP config)"

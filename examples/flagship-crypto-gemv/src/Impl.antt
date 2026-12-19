@@ -1,0 +1,146 @@
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from flagship_crypto_gemv.Spec use ChaChaState, Qr4
+
+-- Structural bounded loop `[0, n)` -> imperative `while`/`for` loop
+unfoldable pub fold_range {ℓ} : {A : Type ℓ} → ℕ → A → (A → ℕ → A) → A
+fold_range zero init step = init
+fold_range (suc k) init step = step (fold_range k init step) k
+
+-- Structural parallel output buffer `[0, n)` -> zero-OOB `&mut [Word]` / multi-thread Metal GPU grid
+unfoldable pub tabulate_range : ℕ → (ℕ → ℕ) → List ℕ
+tabulate_range zero f = []
+tabulate_range (suc k) f = tabulate_range k f ++ [ f k ]
+
+-- ============================================================================
+-- 1. IETF RFC-8439 §2.3 ChaCha20 20-Round 64-Byte Keystream Block
+-- ============================================================================
+
+abbrev wadd32 : ℕ → ℕ → ℕ
+wadd32 x y = bit_and (x + y) 0xFFFFFFFF
+
+abbrev rotl32_16 : ℕ → ℕ
+rotl32_16 x =
+  let v = bit_and x 0xFFFFFFFF in
+  bit_or (bit_and (v * (2 ^ 16)) 0xFFFFFFFF) (v / (2 ^ 16))
+
+abbrev rotl32_12 : ℕ → ℕ
+rotl32_12 x =
+  let v = bit_and x 0xFFFFFFFF in
+  bit_or (bit_and (v * (2 ^ 12)) 0xFFFFFFFF) (v / (2 ^ 20))
+
+abbrev rotl32_8 : ℕ → ℕ
+rotl32_8 x =
+  let v = bit_and x 0xFFFFFFFF in
+  bit_or (bit_and (v * (2 ^ 8)) 0xFFFFFFFF) (v / (2 ^ 24))
+
+abbrev rotl32_7 : ℕ → ℕ
+rotl32_7 x =
+  let v = bit_and x 0xFFFFFFFF in
+  bit_or (bit_and (v * (2 ^ 7)) 0xFFFFFFFF) (v / (2 ^ 25))
+
+abbrev qr4 : ℕ → ℕ → ℕ → ℕ → Qr4
+qr4 a0 b0 c0 d0 =
+  let a1 = wadd32 a0 b0 in
+  let d1 = rotl32_16 (bit_xor d0 a1) in
+  let c1 = wadd32 c0 d1 in
+  let b1 = rotl32_12 (bit_xor b0 c1) in
+  let a2 = wadd32 a1 b1 in
+  let d2 = rotl32_8 (bit_xor d1 a2) in
+  let c2 = wadd32 c1 d2 in
+  let b2 = rotl32_7 (bit_xor b1 c2) in
+  record { a = a2; b = b2; c = c2; d = d2 }
+
+abbrev chacha_double_round : ChaChaState → ChaChaState
+chacha_double_round st =
+  let c0 = qr4 st.s0 st.s4 st.s8 st.s12 in
+  let c1 = qr4 st.s1 st.s5 st.s9 st.s13 in
+  let c2 = qr4 st.s2 st.s6 st.s10 st.s14 in
+  let c3 = qr4 st.s3 st.s7 st.s11 st.s15 in
+  let d0 = qr4 c0.a c1.b c2.c c3.d in
+  let d1 = qr4 c1.a c2.b c3.c c0.d in
+  let d2 = qr4 c2.a c3.b c0.c c1.d in
+  let d3 = qr4 c3.a c0.b c1.c c2.d in
+  record
+    { s0 = d0.a; s1 = d1.a; s2 = d2.a; s3 = d3.a
+    ; s4 = d3.b; s5 = d0.b; s6 = d1.b; s7 = d2.b
+    ; s8 = d2.c; s9 = d3.c; s10 = d0.c; s11 = d1.c
+    ; s12 = d1.d; s13 = d2.d; s14 = d3.d; s15 = d0.d
+    }
+
+abbrev chacha_init : List ℕ → ℕ → List ℕ → ChaChaState
+chacha_init key counter nonce =
+  record
+    { s0 = 0x61707865
+    ; s1 = 0x3320646e
+    ; s2 = 0x79622d32
+    ; s3 = 0x6b206574
+    ; s4 = bit_and (get_or key 0 0) 0xFFFFFFFF
+    ; s5 = bit_and (get_or key 1 0) 0xFFFFFFFF
+    ; s6 = bit_and (get_or key 2 0) 0xFFFFFFFF
+    ; s7 = bit_and (get_or key 3 0) 0xFFFFFFFF
+    ; s8 = bit_and (get_or key 4 0) 0xFFFFFFFF
+    ; s9 = bit_and (get_or key 5 0) 0xFFFFFFFF
+    ; s10 = bit_and (get_or key 6 0) 0xFFFFFFFF
+    ; s11 = bit_and (get_or key 7 0) 0xFFFFFFFF
+    ; s12 = bit_and counter 0xFFFFFFFF
+    ; s13 = bit_and (get_or nonce 0 0) 0xFFFFFFFF
+    ; s14 = bit_and (get_or nonce 1 0) 0xFFFFFFFF
+    ; s15 = bit_and (get_or nonce 2 0) 0xFFFFFFFF
+    }
+
+abbrev chacha_word : ChaChaState → ℕ → ℕ
+chacha_word st i =
+  cond (ltb i 8)
+    (cond (ltb i 4)
+      (cond (ltb i 2) (cond (ltb i 1) st.s0 st.s1) (cond (ltb i 3) st.s2 st.s3))
+      (cond (ltb i 6) (cond (ltb i 5) st.s4 st.s5) (cond (ltb i 7) st.s6 st.s7)))
+    (cond (ltb i 12)
+      (cond (ltb i 10) (cond (ltb i 9) st.s8 st.s9) (cond (ltb i 11) st.s10 st.s11))
+      (cond (ltb i 14) (cond (ltb i 13) st.s12 st.s13) (cond (ltb i 15) st.s14 st.s15)))
+
+unfoldable pub chacha20_block : List ℕ → ℕ → List ℕ → List ℕ
+chacha20_block key counter nonce =
+  cond ((leb 8 (length key)) && (leb 3 (length nonce)))
+    (let st0 = chacha_init key counter nonce in
+     let stf = fold_range 10 st0 (λ st _. chacha_double_round st) in
+     tabulate_range 16 (λ i. wadd32 (chacha_word stf i) (chacha_word st0 i)))
+    []
+
+-- ============================================================================
+-- 2. IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial)
+-- ============================================================================
+
+abbrev crc32_bit_step : ℕ → ℕ
+crc32_bit_step c =
+  cond (eqb (bit_and c 1) 1)
+    (bit_xor (c / (2 ^ 1)) 0xEDB88320)
+    (c / (2 ^ 1))
+
+unfoldable pub crc32_ieee : List ℕ → ℕ → ℕ
+crc32_ieee bytes n =
+  let lim = min n (length bytes) in
+  let final_c = fold_range lim 0xFFFFFFFF (λ crc i.
+    let b = bit_and (get_or bytes i 0) 0xFF in
+    fold_range 8 (bit_xor crc b) (λ c _. crc32_bit_step c)) in
+  bit_xor final_c 0xFFFFFFFF
+
+-- ============================================================================
+-- 3. Multi-Thread Apple M4 Metal Data-Parallel Q8 Row-GEMV Compute Kernel
+-- ============================================================================
+
+unfoldable pub q8_gemv_rows : List ℕ → List ℕ → ℕ → ℕ → List ℕ
+q8_gemv_rows weights x rows cols =
+  let r = cond (leb rows 4096) rows 4096 in
+  let c = cond (leb cols 512) cols 512 in
+  cond ((leb (r * c) (length weights)) && (leb c (length x)))
+    (tabulate_range r (λ row.
+      fold_range c 0 (λ acc col.
+        let w = bit_and (get_or weights (row * c + col) 0) 0xFF in
+        let xi = bit_and (get_or x col 0) 0xFF in
+        acc + w * xi)))
+    []
