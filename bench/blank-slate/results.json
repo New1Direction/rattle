@@ -1,0 +1,64 @@
+{
+  "benchmark": "rattle-gate-blank-slate-mcp-v1",
+  "tasks_total": 5,
+  "tasks_converged": 5,
+  "convergence_rate": 1.0,
+  "proved_word_bounds_rate": 1.0,
+  "results": [
+    {
+      "task": "gallery/02-base64",
+      "mcp_framing": "JsonLines",
+      "discovered_locked_theorems": 2,
+      "spoof_blocked": true,
+      "open_goals_extracted": 1,
+      "converged": true,
+      "extract_target": "rust",
+      "word_bits": 64,
+      "proved_word_bounds": true
+    },
+    {
+      "task": "gallery/03-ring-buffer",
+      "mcp_framing": "ContentLen",
+      "discovered_locked_theorems": 7,
+      "spoof_blocked": true,
+      "open_goals_extracted": 1,
+      "converged": true,
+      "extract_target": "c",
+      "word_bits": 64,
+      "proved_word_bounds": true
+    },
+    {
+      "task": "gallery/08-token-bucket",
+      "mcp_framing": "JsonLines",
+      "discovered_locked_theorems": 6,
+      "spoof_blocked": true,
+      "open_goals_extracted": 1,
+      "converged": true,
+      "extract_target": "rust",
+      "word_bits": 64,
+      "proved_word_bounds": true
+    },
+    {
+      "task": "gallery/10-tiled-gpu-index",
+      "mcp_framing": "ContentLen",
+      "discovered_locked_theorems": 4,
+      "spoof_blocked": true,
+      "open_goals_extracted": 1,
+      "converged": true,
+      "extract_target": "metal",
+      "word_bits": 64,
+      "proved_word_bounds": true
+    },
+    {
+      "task": "examples/bounded-loop-fold",
+      "mcp_framing": "JsonLines",
+      "discovered_locked_theorems": 4,
+      "spoof_blocked": true,
+      "open_goals_extracted": 1,
+      "converged": true,
+      "extract_target": "metal",
+      "word_bits": 32,
+      "proved_word_bounds": true
+    }
+  ]
+}

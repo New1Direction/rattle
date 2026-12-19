@@ -24,13 +24,13 @@ rattle-gate check --locked "$DIR"
 echo "==> 3. Running 52-vector differential oracle: AnTT verified normalizer vs Apple M4 Metal GPU..."
 rattle-gate oracle "$DIR"
 
-echo "==> 4. Extracting & 80-vector GPU-fuzzing production Metal header (kernels/dsv2_verified.h)..."
+echo "==> 4. Extracting, proving 86 64-bit word-bounds, & 80-vector GPU-fuzzing production Metal header (kernels/dsv2_verified.h)..."
 TMP_HDR="$(mktemp)"
 trap 'rm -f "$TMP_HDR"' EXIT
-rattle-gate extract --skip-check --target metal --verify-fuzz 80 --out "$TMP_HDR" "$DIR"
+rattle-gate extract --skip-check --target metal --word-bits 64 --prove-word-bounds --max-input 65535 --verify-fuzz 80 --out "$TMP_HDR" "$DIR"
 if [ -f "$DIR/../../kernels/dsv2_verified.h" ]; then
   diff -u "$DIR/../../kernels/dsv2_verified.h" "$TMP_HDR"
-  echo "  [ok] Production kernels/dsv2_verified.h is byte-for-byte identical to locked AnTT extraction!"
+  echo "  [ok] Production kernels/dsv2_verified.h is byte-for-byte identical to locked @proved-word-bounds AnTT extraction!"
 fi
 
 echo ""

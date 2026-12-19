@@ -238,7 +238,13 @@ fn extract_open_hole_goals(
 ) -> Vec<String> {
     let Ok(out) = Command::new(antt_bin)
         .env("ANTT_CACHE_DIR", cache_sandbox)
-        .args(["check", "--allow-holes", "--process-memory", "6GiB"])
+        .args([
+            "check",
+            "--allow-holes",
+            "--goals",
+            "--process-memory",
+            "6GiB",
+        ])
         .arg(proj_sandbox.join("src"))
         .output()
     else {

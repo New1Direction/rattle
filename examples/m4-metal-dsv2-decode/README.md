@@ -25,13 +25,13 @@ Zero-axiom mechanized AnTT verification, cryptographic specification locking (`r
 
 ## Direct Production Extraction (`kernels/dsv2_verified.h`)
 
-[`kernels/dsv2_verified.h`](../../kernels/dsv2_verified.h) is **generated directly** from [`src/Impl.antt`](src/Impl.antt) by:
+[`kernels/dsv2_verified.h`](../../kernels/dsv2_verified.h) is **generated directly** from [`src/Impl.antt`](src/Impl.antt) with **86 dual-kernel zero-axiom 64-bit overflow-freedom proofs** (`--prove-word-bounds --max-input 65535`) by:
 
 ```sh
-rattle-gate extract --target metal --verify-fuzz 80 --out kernels/dsv2_verified.h verification/dsv2-decode-gate
+rattle-gate extract --target metal --word-bits 64 --prove-word-bounds --max-input 65535 --verify-fuzz 80 --out kernels/dsv2_verified.h verification/dsv2-decode-gate
 ```
 
-Both [`kernels/dsv2.metal`](../../kernels/dsv2.metal) (`dsv2_q4_mm`, `dsv2_q4_mv`, `dsv2_q4_gemm`, `dsv2_mla_attn`, `dsv2_moe_group`) and [`src/metal/mn_dsv2_metal.mm`](../../src/metal/mn_dsv2_metal.mm) (`max_tiles`, `mv_grid_tgs`) `#include` [`kernels/dsv2_verified.h`](../../kernels/dsv2_verified.h) directly, and [`verify.sh`](verify.sh) enforces byte-for-byte zero-drift parity (`diff -u`) alongside `1,360` live Apple M4 Metal GPU fuzz vectors.
+Both [`kernels/dsv2.metal`](../../kernels/dsv2.metal) (`dsv2_q4_mm`, `dsv2_q4_mv`, `dsv2_q4_gemm`, `dsv2_mla_attn`, `dsv2_moe_group`) and [`src/metal/mn_dsv2_metal.mm`](../../src/metal/mn_dsv2_metal.mm) (`max_tiles`, `mv_grid_tgs`) `#include` [`kernels/dsv2_verified.h`](../../kernels/dsv2_verified.h) directly as freestanding branchless `a + b` / `a * b` code (zero host `abort()` traps, zero 64-bit GPU wrap), and [`verify.sh`](verify.sh) enforces byte-for-byte zero-drift parity (`diff -u`) alongside `1,360` live Apple M4 Metal GPU fuzz vectors.
 
 ## Hardware Differential Oracle (`oracle/m4_metal_oracle.mm`)
 

@@ -1,0 +1,27 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond, ◌&&◌
+from bounded_loop_fold.Spec use LoopSummary
+
+unfoldable pub fold_range : {A : Type 0} → ℕ → A → (A → ℕ → A) → A
+fold_range zero acc _ = acc
+fold_range (suc k) acc step = step (fold_range k acc step) k
+
+unfoldable pub gauss_sum_clamped : ℕ → ℕ → ℕ
+gauss_sum_clamped cap n =
+  fold_range n 0 (λ acc i. cond ((leb i cap) && (leb acc (cap - i))) (acc + i) cap)
+
+unfoldable pub argmax_quadratic : ℕ → ℕ → ℕ → ℕ
+argmax_quadratic n a b =
+  fold_range n 0 (λ best i. let score = a * i + b in cond (ltb best score) score best)
+
+unfoldable pub count_aligned4 : ℕ → ℕ
+count_aligned4 n =
+  fold_range n 0 (λ cnt i. cond ((eqb (i % 4) 0) && (ltb cnt n)) (cnt + 1) cnt)
+
+unfoldable pub summarize_loop : ℕ → ℕ → ℕ → ℕ → LoopSummary
+summarize_loop cap n a b =
+  record {
+    clamped_sum = gauss_sum_clamped cap n;
+    max_score = argmax_quadratic n a b
+  }

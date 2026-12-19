@@ -1,0 +1,8 @@
+{
+  "name": "bounded_loop_fold",
+  "mounts": {
+    "std": "../../antt/lib",
+    "native": "../../antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

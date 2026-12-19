@@ -1,0 +1,55 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, ◌&&◌
+from std.Path use refl, ◌≡◌
+from bounded_loop_fold.Impl use argmax_quadratic, count_aligned4, fold_range, gauss_sum_clamped, summarize_loop
+from bounded_loop_fold.Spec use ArgmaxQuadraticSpec, CountAligned4Spec, GaussBoundedSpec
+
+pub gauss_sum_clamped_zero : (cap : ℕ) → gauss_sum_clamped cap 0 ≡ 0
+unfolding gauss_sum_clamped fold_range
+gauss_sum_clamped_zero cap = refl
+
+pub gauss_sum_clamped_le_cap : (cap n : ℕ) → gauss_sum_clamped cap n ≤ cap
+unfolding gauss_sum_clamped fold_range
+gauss_sum_clamped_le_cap cap zero = grind
+gauss_sum_clamped_le_cap cap (suc k) = grind (gauss_sum_clamped_le_cap cap k)
+
+pub gauss_sum_clamped_spec : GaussBoundedSpec gauss_sum_clamped
+unfolding gauss_sum_clamped fold_range
+gauss_sum_clamped_spec =
+  (gauss_sum_clamped_zero, gauss_sum_clamped_le_cap, refl, refl)
+
+pub argmax_quadratic_zero : (a b : ℕ) → argmax_quadratic 0 a b ≡ 0
+unfolding argmax_quadratic fold_range
+argmax_quadratic_zero a b = refl
+
+pub argmax_quadratic_monotone : (k a b : ℕ) → argmax_quadratic k a b ≤ argmax_quadratic (suc k) a b
+unfolding argmax_quadratic fold_range
+argmax_quadratic_monotone k a b = grind
+
+pub argmax_quadratic_dominates_last : (k a b : ℕ) → a * k + b ≤ argmax_quadratic (suc k) a b
+unfolding argmax_quadratic fold_range
+argmax_quadratic_dominates_last k a b = grind
+
+pub argmax_quadratic_spec : ArgmaxQuadraticSpec argmax_quadratic
+unfolding argmax_quadratic fold_range
+argmax_quadratic_spec =
+  (argmax_quadratic_zero, argmax_quadratic_monotone, argmax_quadratic_dominates_last)
+
+pub count_aligned4_spec : CountAligned4Spec count_aligned4
+unfolding count_aligned4 fold_range
+count_aligned4_spec = (refl, refl, refl, refl)
+
+pub summarize_loop_coherent : (cap n a b : ℕ) →
+  ((summarize_loop cap n a b).clamped_sum ≡ gauss_sum_clamped cap n)
+  × ((summarize_loop cap n a b).max_score ≡ argmax_quadratic n a b)
+unfolding summarize_loop
+summarize_loop_coherent cap n a b = (refl, refl)
+
+unfoldable pub liveness_check : Bool
+unfolding gauss_sum_clamped argmax_quadratic count_aligned4 summarize_loop fold_range
+liveness_check =
+  (eqb (gauss_sum_clamped 100 10) 45)
+  && (eqb (argmax_quadratic 8 3 5) 26)
+  && (eqb (count_aligned4 17) 5)
+  && (eqb (summarize_loop 100 10 3 5).clamped_sum 45)

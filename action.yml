@@ -20,10 +20,22 @@ inputs:
     description: "Number of differential `antt nf` vs compiled native fuzz vectors per extracted function"
     required: false
     default: "50"
+  word-bits:
+    description: "Extracted word width (`32` or `64`)"
+    required: false
+    default: "64"
+  prove-word-bounds:
+    description: "Prove zero intermediate Add/Mul word-width overflow in AnTT (`true` or `false`)"
+    required: false
+    default: "false"
+  max-input:
+    description: "Domain upper bound for `--prove-word-bounds` and `--verify-fuzz`"
+    required: false
+    default: "2048"
   release-tag:
     description: "Prebuilt toolchain release tag to install"
     required: false
-    default: "v0.2.0"
+    default: "v0.3.0"
 
 runs:
   using: "composite"
@@ -59,9 +71,14 @@ runs:
         if [[ -n "${{ inputs.extract-out }}" ]]; then
           OUT_ARGS=(--out "${{ inputs.extract-out }}")
         fi
+        WB_ARGS=(--word-bits "${{ inputs.word-bits }}" --max-input "${{ inputs.max-input }}")
+        if [[ "${{ inputs.prove-word-bounds }}" == "true" ]]; then
+          WB_ARGS+=(--prove-word-bounds)
+        fi
         rattle-gate extract \
           --skip-check \
           --target "${{ inputs.extract-target }}" \
+          "${WB_ARGS[@]}" \
           --verify-fuzz "${{ inputs.verify-fuzz }}" \
           "${OUT_ARGS[@]}" \
           "${{ inputs.target }}"

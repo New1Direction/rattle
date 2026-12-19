@@ -41,5 +41,11 @@ jobs:
       - name: Verify all 10 spec-locked Proven Gallery primitives (judge + proved kernels)
         run: ./gallery/verify_all.sh
 
+      - name: Verify bounded-loop fold_range extraction & 32-bit proved word-bounds
+        run: ./examples/bounded-loop-fold/verify.sh
+
       - name: Run closed-loop locked-repair & native Rust/C extraction fuzz benchmark
         run: ./bench/locked-repair/run_eval.sh
+
+      - name: Run Blank-Slate JSON-RPC 2.0 MCP synthesis & proved-word-bounds benchmark
+        run: ./bench/blank-slate/run_eval.sh

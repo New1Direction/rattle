@@ -1,0 +1,26 @@
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record LoopSummary : Type 0 where
+  pub clamped_sum : ℕ
+  pub max_score : ℕ
+
+abbrev pub GaussBoundedSpec : (ℕ → ℕ → ℕ) → Type 0
+GaussBoundedSpec f =
+  ((cap : ℕ) → f cap 0 ≡ 0)
+  × ((cap n : ℕ) → f cap n ≤ cap)
+  × (f 100 5 ≡ 10)
+  × (f 6 5 ≡ 6)
+
+abbrev pub ArgmaxQuadraticSpec : (ℕ → ℕ → ℕ → ℕ) → Type 0
+ArgmaxQuadraticSpec g =
+  ((a b : ℕ) → g 0 a b ≡ 0)
+  × ((k a b : ℕ) → g k a b ≤ g (suc k) a b)
+  × ((k a b : ℕ) → a * k + b ≤ g (suc k) a b)
+
+abbrev pub CountAligned4Spec : (ℕ → ℕ) → Type 0
+CountAligned4Spec h =
+  (h 0 ≡ 0)
+  × (h 4 ≡ 1)
+  × (h 9 ≡ 3)
+  × (h 16 ≡ 4)

@@ -30,6 +30,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod extract;
+mod mcp;
 mod repair;
 
 #[derive(Debug, Clone)]
@@ -105,8 +106,9 @@ fn usage() {
   rattle-gate check [--json] [--allow-axioms A,B] <SPEC.antt> <IMPL.antt|IMPL.rt> [PROOF.antt]
   rattle-gate lock [--out FILE] [--allow-axioms A,B] <PROJECT_DIR>
   rattle-gate oracle [--json] [--cmd CMD] [--tol EPS] <PROJECT_DIR>
-  rattle-gate extract --target rust|c|metal [--word-bits 32|64] [--out FILE] [--verify-fuzz N] <PROJECT_DIR>
+  rattle-gate extract --target rust|c|metal [--word-bits 32|64] [--prove-word-bounds] [--max-input M] [--out FILE] [--verify-fuzz N] <PROJECT_DIR>
   rattle-gate repair-step [--locked] [--lock-file FILE] <PROJECT_DIR>
+  rattle-gate mcp
   rattle-gate doctor
 
 gates executed by `rattle-gate check`:
@@ -142,6 +144,7 @@ fn main() -> ExitCode {
         "oracle" => cmd_oracle(&args[1..]),
         "extract" => extract::cmd_extract(&args[1..]),
         "repair-step" => repair::cmd_repair_step(&args[1..]),
+        "mcp" => mcp::cmd_mcp(&args[1..]),
         "--version" | "-V" => {
             println!("rattle-gate {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

@@ -6,7 +6,7 @@ on:
       release_tag:
         description: "GitHub Release tag containing prebuilt Linux x86_64 binaries"
         required: false
-        default: "v0.2.0"
+        default: "v0.3.0"
   release:
     types: [published]
 
@@ -31,7 +31,7 @@ jobs:
       - name: Determine release tag
         id: meta
         run: |
-          TAG="${{ github.event.inputs.release_tag || github.event.release.tag_name || 'v0.2.0' }}"
+          TAG="${{ github.event.inputs.release_tag || github.event.release.tag_name || 'v0.3.0' }}"
           OWNER_LC="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${OWNER_LC}/rattle" >> "$GITHUB_OUTPUT"
@@ -53,3 +53,4 @@ jobs:
         run: |
           docker run --rm "${{ steps.meta.outputs.image }}:latest" rattle-gate doctor
           docker run --rm "${{ steps.meta.outputs.image }}:latest" rattle-gate check --locked /opt/rattle/gallery/01-varint
+          docker run --rm "${{ steps.meta.outputs.image }}:latest" rattle-gate extract --target c --word-bits 32 --prove-word-bounds --max-input 65535 --verify-fuzz 20 /opt/rattle/examples/bounded-loop-fold > /dev/null

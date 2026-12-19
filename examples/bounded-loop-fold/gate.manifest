@@ -1,0 +1,10 @@
+spec_file = src/Spec.antt
+impl_file = src/Impl.antt
+proof_file = src/Proof.antt
+
+theorem = bounded_loop_fold.Proof.gauss_sum_clamped_spec
+theorem = bounded_loop_fold.Proof.argmax_quadratic_spec
+theorem = bounded_loop_fold.Proof.count_aligned4_spec
+theorem = bounded_loop_fold.Proof.summarize_loop_coherent
+
+liveness = src/Proof.antt | liveness_check | true

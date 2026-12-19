@@ -1,12 +1,12 @@
-name: Publish Prebuilt Toolchain Release (v0.2.0+)
+name: Publish Prebuilt Toolchain Release (v0.3.0+)
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.2.0)"
+        description: "Release tag to publish (e.g. v0.3.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
       base_tag:
         description: "Base release tag providing unchanged antt / antt-core / Stage-5 rattle binaries"
         required: false
@@ -116,6 +116,6 @@ jobs:
             gh release upload "${TAG}" rattle-${TAG}-*.tar.gz SHA256SUMS.txt --clobber
           else
             gh release create "${TAG}" rattle-${TAG}-*.tar.gz SHA256SUMS.txt \
-              --title "${TAG} — Spec Locking, Rust/C/Metal Extraction, Hardware Oracle & 14-Hole Adversary" \
-              --notes "Prebuilt native \`aarch64-apple-darwin\` and \`x86_64-unknown-linux\` archives shipping \`antt\`, \`antt-core --kernel proved\`, \`rattle-gate 0.2.0\` (\`check --locked\`, \`lock\`, \`oracle\`, \`extract --target rust|c|metal\`, \`repair-step\`), and Stage-5 \`-O3\` \`rattle\`."
+              --title "${TAG} — Proved Word-Bounds, Bounded-Loop Extraction, Zero-Dep MCP Server & Spec-Hacking Report" \
+              --notes "Prebuilt native \`aarch64-apple-darwin\` and \`x86_64-unknown-linux\` archives shipping \`antt\`, \`antt-core --kernel proved\`, \`rattle-gate 0.3.0\` (\`check --locked\`, \`lock\`, \`oracle\`, \`extract --prove-word-bounds\` + \`fold_range\` bounded loops across Rust/C11/Metal, \`repair-step\`, and zero-dep JSON-RPC 2.0 \`mcp\` server), and Stage-5 \`-O3\` \`rattle\`."
           fi
