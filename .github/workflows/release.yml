@@ -62,7 +62,9 @@ jobs:
           (
             cd "$INNER_DIR"
             rm -f SHA256SUMS.txt
-            FILES="$(find bin lib -type f 2>/dev/null | sort)"
+            DIRS=(bin)
+            [[ -d lib ]] && DIRS+=(lib)
+            FILES="$(find "${DIRS[@]}" -type f | sort)"
             if command -v sha256sum >/dev/null 2>&1; then
               # shellcheck disable=SC2086
               sha256sum $FILES > SHA256SUMS.txt
