@@ -1,13 +1,15 @@
-# Rattle & AnTT — Developer-Friendly Verified Systems, WebAssembly & GPU Edition (`rattle-gate` `v0.7.0`)
+# Rattle & AnTT — unofficial fork with `rattle-gate` `v0.7.0`
 
-Write small, readable functional specifications and implementations in **AnTT**, verify them through **two independent proof kernels + a 6-gate specification adversary** (so neither humans nor AI agents can accidentally or adversarially weaken a spec), and extract **zero-overflow, zero-OOB Safe Rust (`cargo test`, zero-copy `&[u8]`/`&mut [u8]`), C11/C++17 (`const uint8_t*`), Python (`ctypes` / zero-copy `bytes` & NumPy), zero-dependency WebAssembly (`.wasm` + `.mjs` + `.d.ts` + single-file HTML5 `--playground`), and multi-thread Apple Metal GPU compute shaders**—or audit existing handwritten legacy C/Rust code for subtle counterexamples (`rattle-gate audit`)—in one command.
+> **Unofficial fork** of Anthropic's research-preview [Rattle/AnTT monorepo](https://github.com/anthropics/rattle). Not made, reviewed or endorsed by Anthropic. `rattle-gate`, the prebuilt installer and the macOS work are by New1Direction.
 
-- **Works natively on macOS (Apple Silicon & Intel) and Linux (`x86_64`)** — prebuilt binaries install in ~3 seconds; no Bazel monorepo or 64 GB RAM required.
+Write small, readable functional specifications and implementations in **AnTT**, verify them through **AnTT's two proof kernels (`judge` and the Lean-proved kernel) + a 6-gate specification adversary** (to catch common ways humans and AI agents weaken a spec), and extract **Safe Rust (overflow-free and in-bounds for inputs up to `max_input`, default 3,000,000,000; add `--contracts enforce` to guard larger inputs) (`cargo test`, zero-copy `&[u8]`/`&mut [u8]`), C11/C++17 (`const uint8_t*`), Python (`ctypes` / zero-copy `bytes` & NumPy), zero-dependency WebAssembly (`.wasm` + `.mjs` + `.d.ts` + single-file HTML5 `--playground`), and multi-thread Apple Metal GPU compute shaders**—or audit existing handwritten legacy C/Rust code for subtle counterexamples (`rattle-gate audit`)—in one command.
+
+- **Works natively on macOS (Apple Silicon & Intel) and Linux (`x86_64`)** — prebuilt binaries install in about 15 seconds; no Bazel monorepo or 64 GB RAM required.
 - **Built for both humans and AI coding agents** — write plain ASCII (`->`, `<=`, `\nat`, `_+_`) with `rattle-gate fmt`, get live sub-second `?hole` `⊢` goals & beginner hints with `rattle-gate watch`, and connect Claude Code, Cursor, VS Code, or Codex in one command via `rattle-gate mcp`.
 
 ---
 
-## 1. Install in 10 Seconds
+## 1. Install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/New1Direction/rattle/main/install.sh | bash
@@ -57,7 +59,7 @@ safe_midpoint_spec lo hi h = ((omega, omega), refl, refl)
 
 > **Hate typing Unicode?** Write plain ASCII (`\nat`, `->`, `<=`, `===`, `\times`, `_+_`) and run **`rattle-gate fmt`** — it converts ASCII shorthands to canonical AnTT Unicode automatically! See the [**5-Minute Quickstart**](docs/QUICKSTART.md) and [**Rust & Lean 4 → AnTT Cheat Sheet**](docs/CHEATSHEET.md).
 
-What **`rattle-gate build`** does in ~2.5 seconds:
+What **`rattle-gate build`** does (about 20 seconds for the minimal template on a 4-core Linux box):
 1. Runs all **6 dual-kernel & adversary gates** (`SPEC_LOCK_VERIFY`, `STATIC_TRAP_SCAN`, `CLEAN_ROOM_DUAL_KERNEL`, `PREMISE_VACUITY_BOT`, `TRIVIAL_IMPL_ADVERSARY`, `LIVENESS_WITNESS`).
 2. Synthesizes and dual-kernel proves **32-bit word-overflow, shift-width, and zero-OOB slice theorems** (`--prove-word-bounds` up to `max_input = 3,000,000,000` — catching `(lo + hi) / 2` overflow bugs automatically!).
 3. Emits freestanding `#[forbid(unsafe_code)]` Rust (`build/my_fast_clamp.rs`), C11 (`build/my_fast_clamp.h`), Python `ctypes` + native `-O3` `.dylib`/`.so` (`--target python`), zero-toolchain WebAssembly + single-file HTML5 playground (`--target wasm --playground`), or multi-thread Apple Metal GPU kernels (`--target metal`), and differentially fuzz-tests them against `antt nf`.
@@ -82,7 +84,7 @@ rattle-gate mcp-config --client all --write
 rattle-gate mcp-config --client codex
 ```
 
-In our [**24-Trajectory Live Unassisted LLM Blank-Slate Study (`bench/live-llm-mcp/`)**](bench/live-llm-mcp/README.md) (`12` tasks × `2` conditions, starting from `0`-byte `Impl.antt` + `Proof.antt`):
+In our [**24-Trajectory Live Unassisted LLM Blank-Slate Study (`bench/live-llm-mcp/`)**](bench/live-llm-mcp/README.md) (`12` tasks × `2` conditions, starting from `0`-byte `Impl.antt` + `Proof.antt`; our own run with one model, graded by `rattle-gate`, and the 24 workspaces are not committed):
 - **Raw `antt check` (`Unlocked`):** `12/12` (`100%`) exited `antt check == 0`, yet **`4/12` (`33.3%`) silently shipped broken code** (two out-of-bounds C/Metal slice over-reads masked by `get_or`'s mathematical `0` default, one 32-bit modular multiplication overflow, and one theorem-signature drift).
 - **`rattle-gate mcp` (`Locked MCP`):** **`12/12` (`100%`)** passed all 6 adversary gates, proved 32-bit word/shift/zero-OOB safety, and passed 30-vector C11 differential fuzzing (`0%` silent failure rate).
 
@@ -130,7 +132,7 @@ In our [**24-Trajectory Live Unassisted LLM Blank-Slate Study (`bench/live-llm-m
 | [**15.7B DeepSeek-V2-Lite Q4 on Apple M4 Metal (`examples/m4-metal-dsv2-decode/`)**](examples/m4-metal-dsv2-decode/README.md) | 12 zero-axiom theorems + **86/86 proved 64-bit word-bound obligations** across 17 Q4/FlashMLA/MoE functions running live on Apple M4 (`15.284960` batched vs `15.284959` step-1 decode perplexity) |
 | [**10-Item Proven Systems Gallery (`gallery/`)**](gallery/README.md) | Spec-locked `varint`, `base64`, `ring-buffer`, `json-number`, `utf8-scalar`, `safe-midpoint-bsearch`, `constant-time-eq`, `token-bucket`, `interval-merge`, `tiled-gpu-index` |
 | [**Technical Report (`docs/SPEC_HACKING_AND_EXTRACTION.md`)**](docs/SPEC_HACKING_AND_EXTRACTION.md) | Architecture, 50-case spec-hacking benchmark (`0%` → `100%` detection), `.core.antt` extraction, and 24-run live LLM study |
-| [**Holes Log (`HOLES.md`)**](HOLES.md) & [**Upstream Advisories**](docs/UPSTREAM_ADVISORIES.md) | 11 runnable PoCs (`./holes/run_pocs.sh`) covering `HOLE-001`..`HOLE-014` and 5 self-contained upstream advisories |
+| [**Holes Log (`HOLES.md`)**](HOLES.md) & [**Upstream Advisories**](docs/UPSTREAM_ADVISORIES.md) | 11 runnable PoCs (`./holes/run_pocs.sh`) covering `HOLE-005`..`HOLE-008` and `HOLE-010`..`HOLE-014`, and 5 write-ups of known upstream holes |
 
 ---
 
