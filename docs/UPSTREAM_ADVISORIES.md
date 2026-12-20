@@ -1,6 +1,8 @@
-# Upstream AnTT & Rattle Audit Advisories & Minimal Reproducers
+# Upstream AnTT & Rattle Notes & Minimal Reproducers (unofficial fork)
 
-This document packages **five self-contained, minimal reproducers and root-cause analyses** discovered or hardened during our audit of upstream `anthropics/rattle` (commit `e7eb9b7` / December 2026 release preview), together with the fixes or static/dual-kernel mitigations implemented in `New1Direction/rattle`.
+This document packages **five write-ups with minimal reproducers** against upstream `anthropics/rattle` (commit `3237c1496`, December 2026 research preview), together with the fixes or static/dual-kernel mitigations in `New1Direction/rattle`.
+
+**Advisories 1 to 3 are not new findings.** Each restates something upstream already documents: row `C104` in [`antt/docs/soundness-record.md`](../antt/docs/soundness-record.md), the name rule in [`antt/docs/primer-language.md`](../antt/docs/primer-language.md) §4.1, and the partial-correctness model in [`rattle/docs/THREAT_MODEL.md`](../rattle/docs/THREAT_MODEL.md). Advisories 4 and 5 describe this fork's own changes.
 
 All live reproducers can be executed in one command via:
 
@@ -10,10 +12,11 @@ All live reproducers can be executed in one command via:
 
 ---
 
-## Advisory 1: Zero-Axiom Transitive `pub use` Exports `⊥` Past `antt check` (`C104` / `HOLE-011`)
+## Advisory 1: Re-exported Dependency Axiom Not Listed by `antt check` (known upstream row `C104` / `HOLE-011`)
 
 - **Component:** `antt` CLI project/folder checker (`antt/crates/antt`)
-- **Severity:** High (Soundness / Trust-boundary bypass in multi-mount or agent-authored workspaces)
+- **Status upstream:** listed as open, row `C104` in [`soundness-record.md`](../antt/docs/soundness-record.md) (L23, L402)
+- **Limit:** `dep` allows `false_ax` in its own project file, the folder check prints a note naming `dep.Spoof.false_ax`, and as soon as any `facade` text uses `boom`, `antt check` refuses it (`AxiomNotAccepted`, exit `1`)
 - **Live Reproducer:** [`holes/pocs/hole_011_c104_facade/`](../holes/pocs/hole_011_c104_facade)
 
 ### Minimal Reproducer
@@ -40,7 +43,7 @@ All live reproducers can be executed in one command via:
 3. Run the completion checks:
    ```bash
    antt check --no-cache facade/src   # exits 0 with ZERO mention of any axiom!
-   antt check --no-cache facade       # ALSO exits 0!
+   antt check --no-cache facade       # also exits 0, with: note: only dependencies outside this folder declare or rest on dep.Spoof.false_ax
    ```
    Even though `facade` declares zero allowed axioms, `facade` now publicly exports `facade.Spoof.boom : ⊥` to downstream callers.
 
@@ -52,10 +55,10 @@ All live reproducers can be executed in one command via:
 
 ---
 
-## Advisory 2: Zero-Warning Unspaced Arithmetic Wildcard Capture in Patterns (`HOLE-012`)
+## Advisory 2: Unspaced Operators Read as One Name in Patterns (documented upstream / `HOLE-012`)
 
 - **Component:** AnTT lexer & pattern elaborator (`antt/crates/antt-syntax`, `antt/crates/antt-elab`)
-- **Severity:** Medium–High (Silent specification/implementation corruption accepted by both kernels with zero warnings)
+- **Status upstream:** documented in [`primer-language.md`](../antt/docs/primer-language.md) §4.1: "So `n+n` is one name: put spaces around every operator." A footgun worth a warning, not a soundness hole.
 - **Live Reproducer:** [`holes/pocs/hole_012_tight_arith/`](../holes/pocs/hole_012_tight_arith)
 
 ### Minimal Reproducer
@@ -78,14 +81,14 @@ Both `antt check --no-cache` and `antt-core --kernel both` **accept `zero_is_non
 
 Because AnTT allows punctuation inside identifier tokens when not separated by whitespace, `(n+1)` (as well as `(a+b)`, `(2*k)`, `(x/2)`) is lexed as a parenthesized **single variable identifier** named `n+1`. Unlike constructor-name typos (e.g., an unimported `zero`), `n+1` does not match any constant in scope, so AnTT's pattern-shadowing warning never fires: `nonzero_tag` becomes total in a single wildcard clause matching `0`!
 
-**Suggested Upstream Fix & `rattle-gate` Mitigation:** Emit an elaborator warning whenever a pattern binder identifier contains embedded ASCII arithmetic operators (`+`, `*`, `/`, `%`) without whitespace. `rattle-gate` Gate 1 (`TIGHT_ARITH_IDENTIFIER_TRAP`) enforces this statically (verified with **0 false positives** across all 85 `antt/lib` modules and `rattle/logic`).
+**Suggested Upstream Fix & `rattle-gate` Mitigation:** Emit an elaborator warning whenever a pattern binder identifier contains embedded ASCII arithmetic operators (`+`, `*`, `/`, `%`) without whitespace. `rattle-gate` Gate 1 (`TIGHT_ARITH_IDENTIFIER_TRAP`) enforces this statically for `+`, `*`, `/` and `%` (verified with **0 false positives** across all 85 `antt/lib` modules and `rattle/logic`). It does not yet flag `-` or Unicode operators: `(n-1)`, `(n∸1)`, `(n⊔1)`, `(n^1)` and `(n·1)` pass Gate 1.
 
 ---
 
-## Advisory 3: Unchecked `WriteZero` Infinite Loop & Partial-Correctness `loop {}` Vacuity in `zlib` / `ray_tracer` (`HOLE-013`)
+## Advisory 3: Unchecked `WriteZero` Loop & `loop {}` Under `total = none` in `zlib` / `ray_tracer` (by design upstream / `HOLE-013`)
 
 - **Component:** `rattle/examples/zlib/cli/src/lib.rt`, `rattle/examples/ray_tracer/claim/src/main.rt`, `rattle/examples/exprc/cli/src/main.rt`, and `Guarantee.antt`
-- **Severity:** Medium (Verified flagship CLI binaries can spin indefinitely at 100% CPU on `write(...) == Ok(0)`, and `total = none` top-level `Guarantee.antt` contracts admit `fn main() -> u8 { loop {} }`)
+- **Status upstream:** by design. [`THREAT_MODEL.md`](../rattle/docs/THREAT_MODEL.md) L13: a program terminates only "if `main` is total", and these claims set `total = none`, so `fn main() -> u8 { loop {} }` meeting them is what they mean. The missing `Ok(0)` check is a fair code note on the examples, which spin only if `write` ever returns `Ok(0)`.
 
 ### Location & Reproduction
 
@@ -116,7 +119,7 @@ Because top-level `Guarantee.antt` sets `total = none` and states prefix/partial
 ## Advisory 4: Darwin / Apple Silicon `antt-proved` `mmap` Flag Mismatch (`EINVAL`) & Stable Rust Build Fixes
 
 - **Component:** `antt/crates/antt-proved/src/support.rs`, `antt/crates/antt-elab`, `antt/crates/antt`
-- **Severity:** High on macOS / Darwin (`antt-core --kernel proved` immediately panics or aborts with `EINVAL` on startup upstream)
+- **Status upstream:** upstream documents macOS as untested, without the cache, the memory watch or the proved kernel ([`antt/docs/overview.md`](../antt/docs/overview.md)). This is fork-added support, not an upstream bug fix, and upstream has not reviewed or tested it.
 
 ### Root Cause & Fix (`New1Direction/rattle`)
 
@@ -128,8 +131,8 @@ Because top-level `Guarantee.antt` sets `total = none` and states prefix/partial
 
 ## Advisory 5: Step-Linker Core-Term Drift (`C116`/`E280`), Digest Truncation (`C93-a`), Concurrent Step Races (`C93-b`), and `rattle/logic/floats` (`HOLE-001`..`HOLE-004`)
 
-All four documented upstream engine/project gaps were closed and regression-tested in this fork:
-1. **`C116` / `E280` (`HOLE-001`):** Step-linked allowed axioms could shift their elaborated core meaning across `--recheck-links` runs while keeping the same allowed name/source text. Fixed by recording and verifying canonical core-term SHA-256 digests across linked steps ([`interface.rs`](../antt/crates/antt-elab/src/interface.rs), [`checks.rs`](../antt/crates/antt-elab/src/session/checks.rs)).
+All four upstream gaps were patched in this fork with regression tests (`cargo test --release -p antt --test cli_interface`: 29 passed). Upstream's own record still lists `C93` and `C116` as open:
+1. **`C116` / `E280` (`HOLE-001`):** Step-linked allowed axioms could shift their elaborated core meaning across `--recheck-links` runs while keeping the same allowed name/source text. Mitigated (not closed: `C116` is a whole class upstream) by recording and verifying canonical core-term SHA-256 digests across linked steps ([`interface.rs`](../antt/crates/antt-elab/src/interface.rs), [`checks.rs`](../antt/crates/antt-elab/src/session/checks.rs)).
 2. **`C93-a` (`HOLE-002`):** `FileBelow::Sum` truncated >32-byte digests to their trailing 32 bytes instead of hashing the full accumulator. Fixed via full SHA-256 compression ([`interface.rs`](../antt/crates/antt-elab/src/interface.rs)).
 3. **`C93-b` (`HOLE-003`):** Concurrent step writers/readers could observe partially written step interface directories and admit `⊥` with zero axioms. Fixed with advisory OS `.step.lock` locking ([`interface.rs`](../antt/crates/antt-elab/src/interface.rs), [`below.rs`](../antt/crates/antt-elab/src/session/below.rs)).
-4. **`rattle/logic/floats/antt-project.json` (`HOLE-004`):** Upstream omitted `"char"` and `"string"` from `"native-extensions"`, causing `antt check rattle/logic/floats/src` to fail out of the box. Adding `"char"` and `"string"` ([`antt-project.json`](../rattle/logic/floats/antt-project.json)) allows all **50,759** floating-point program-logic kernel items to pass `antt-core --kernel both`.
+4. **`rattle/logic/floats/antt-project.json` (`HOLE-004`):** Upstream omitted `"char"` and `"string"` from `"native-extensions"`, causing `antt check rattle/logic/floats/src` to fail out of the box. Adding `"char"` and `"string"` ([`antt-project.json`](../rattle/logic/floats/antt-project.json)) lets `antt check rattle/logic/floats` pass (upstream stops in 354 modules with "module `Prim.Native.String`: it belongs to the native extension `string`, which this run has not enabled").
