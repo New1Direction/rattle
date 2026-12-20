@@ -1706,7 +1706,9 @@ fn emit_wasm_binop(
             }
         }
         BinOp::WrapShl => {
-            if b.proved_bounds {
+            if b.proved_bounds
+                || matches!(rhs, IrExpr::NatLit(k) if *k < layouts.word_bits as u64)
+            {
                 b.code.push(if is_64 { 0x86 } else { 0x74 });
             } else {
                 let lk = b.alloc_local(b.word_vt);
@@ -1727,7 +1729,9 @@ fn emit_wasm_binop(
             }
         }
         BinOp::Shr => {
-            if b.proved_bounds {
+            if b.proved_bounds
+                || matches!(rhs, IrExpr::NatLit(k) if *k < layouts.word_bits as u64)
+            {
                 b.code.push(if is_64 { 0x88 } else { 0x76 });
             } else {
                 let lk = b.alloc_local(b.word_vt);

@@ -541,6 +541,10 @@ pub(crate) fn cmd_extract(args: &[String]) -> ExitCode {
         None
     };
 
+    // 2d. Verified power-of-two bitwise strength reduction (`/ 2^k -> >> k`, `% 2^k -> & (2^k-1)`,
+    // overflow-free `* 2^k -> << k`, and provably disjoint-bitmask `+ -> |`) across all 5 targets!
+    specialize_bitwise_strength_reduction(&mut ir, word_bits, proved_bounds.is_some());
+
     // 3. Emit target code (`rust`, `c`, `metal`, `python`, or `wasm`)
     let py_stem = crate::python_target::stem_from_out_path(out_file.as_deref(), &ir.impl_mod);
     let py_c_shim = if target == ExtractTarget::Python {
@@ -2254,6 +2258,864 @@ fn match_bit_and_mask(e: &IrExpr, mask: u64) -> Option<&IrExpr> {
     None
 }
 
+// ============================================================================
+// Verified Bitwise Strength Reduction (`/ 2^k`, `% 2^k`, `* 2^k`, disjoint `+`)
+// ============================================================================
+
+pub(crate) fn specialize_bitwise_strength_reduction(
+    ir: &mut IrModule,
+    word_bits: u32,
+    proved_word_bounds: bool,
+) {
+    let word_max: u64 = if word_bits == 32 {
+        u32::MAX as u64
+    } else {
+        u64::MAX
+    };
+    let mut fn_ret_masks: BTreeMap<String, u64> = BTreeMap::new();
+    for f in &mut ir.fns {
+        let let_masks: BTreeMap<String, u64> = BTreeMap::new();
+        f.body = strength_reduce_expr(
+            &f.body,
+            word_bits,
+            word_max,
+            proved_word_bounds,
+            &let_masks,
+            &fn_ret_masks,
+        );
+        if f.ret == IrType::Nat {
+            let rmask =
+                possible_ones_mask(&f.body, word_bits, word_max, &let_masks, &fn_ret_masks);
+            fn_ret_masks.insert(f.name.clone(), rmask);
+        }
+    }
+}
+
+/// Conservative over-approximation of bit positions in `[0, word_bits)` that can be `1`.
+/// Soundness invariant: every possible runtime evaluation `v` of `e` satisfies `(v & !mask) == 0`.
+fn possible_ones_mask(
+    e: &IrExpr,
+    word_bits: u32,
+    word_max: u64,
+    let_masks: &BTreeMap<String, u64>,
+    fn_ret_masks: &BTreeMap<String, u64>,
+) -> u64 {
+    match e {
+        IrExpr::NatLit(n) => *n & word_max,
+        IrExpr::BoolLit(_) => 1,
+        IrExpr::Var(v) => let_masks.get(v).copied().unwrap_or(word_max) & word_max,
+        IrExpr::Call(fnm, _) => fn_ret_masks.get(fnm).copied().unwrap_or(word_max) & word_max,
+        IrExpr::Bin(BinOp::BitAnd, a, b) => {
+            possible_ones_mask(a, word_bits, word_max, let_masks, fn_ret_masks)
+                & possible_ones_mask(b, word_bits, word_max, let_masks, fn_ret_masks)
+        }
+        IrExpr::Bin(BinOp::BitOr | BinOp::BitXor, a, b) => {
+            (possible_ones_mask(a, word_bits, word_max, let_masks, fn_ret_masks)
+                | possible_ones_mask(b, word_bits, word_max, let_masks, fn_ret_masks))
+                & word_max
+        }
+        IrExpr::Bin(BinOp::Mod, _, b) => {
+            if let IrExpr::NatLit(m) = **b
+                && m > 0
+                && m.is_power_of_two()
+            {
+                (m - 1) & word_max
+            } else if let IrExpr::NatLit(m) = **b
+                && m > 1
+            {
+                let top = m - 1;
+                (u64::MAX >> top.leading_zeros()) & word_max
+            } else {
+                word_max
+            }
+        }
+        IrExpr::Bin(BinOp::Shr, a, b) => {
+            let ma = possible_ones_mask(a, word_bits, word_max, let_masks, fn_ret_masks);
+            if let IrExpr::NatLit(k) = **b {
+                if k >= word_bits as u64 {
+                    0
+                } else {
+                    (ma >> (k as u32)) & word_max
+                }
+            } else if ma == 0 {
+                0
+            } else {
+                (u64::MAX >> ma.leading_zeros()) & word_max
+            }
+        }
+        IrExpr::Bin(BinOp::Shl | BinOp::WrapShl, a, b) => {
+            let ma = possible_ones_mask(a, word_bits, word_max, let_masks, fn_ret_masks);
+            if let IrExpr::NatLit(k) = **b {
+                if k >= word_bits as u64 {
+                    0
+                } else {
+                    (ma << (k as u32)) & word_max
+                }
+            } else {
+                word_max
+            }
+        }
+        IrExpr::Cond(_, t, f) => {
+            (possible_ones_mask(t, word_bits, word_max, let_masks, fn_ret_masks)
+                | possible_ones_mask(f, word_bits, word_max, let_masks, fn_ret_masks))
+                & word_max
+        }
+        IrExpr::Let(v, val, body) => {
+            let vm = possible_ones_mask(val, word_bits, word_max, let_masks, fn_ret_masks);
+            let mut inner = let_masks.clone();
+            inner.insert(v.clone(), vm);
+            possible_ones_mask(body, word_bits, word_max, &inner, fn_ret_masks)
+        }
+        _ => word_max,
+    }
+}
+
+/// Converts a pure `Cond` tree whose leaves are all powers of two `2^k` (`0 <= k < word_bits`)
+/// into the corresponding `Cond` tree of shift amounts `k`.
+fn try_log2_tree(e: &IrExpr, word_bits: u32) -> Option<IrExpr> {
+    match e {
+        IrExpr::NatLit(c) if *c > 0 && c.is_power_of_two() => {
+            let k = c.trailing_zeros();
+            if k < word_bits {
+                Some(IrExpr::NatLit(k as u64))
+            } else {
+                None
+            }
+        }
+        IrExpr::Cond(c, t, f) => {
+            let lt = try_log2_tree(t, word_bits)?;
+            let lf = try_log2_tree(f, word_bits)?;
+            Some(IrExpr::Cond(c.clone(), Box::new(lt), Box::new(lf)))
+        }
+        _ => None,
+    }
+}
+
+fn check_var_div_rhs(e: &IrExpr, var: &str) -> (usize, bool) {
+    match e {
+        IrExpr::Bin(BinOp::Div, a, b) if matches!(&**b, IrExpr::Var(v) if v == var) => {
+            let (ca, ba) = check_var_div_rhs(a, var);
+            (ca + 1, ba)
+        }
+        IrExpr::Var(v) => (0, v == var),
+        IrExpr::SliceLen(s) => (0, s == var),
+        IrExpr::NatLit(_) | IrExpr::BoolLit(_) | IrExpr::NoneLit(_) | IrExpr::EnumLit { .. } => {
+            (0, false)
+        }
+        IrExpr::Field(a, _) | IrExpr::SomeVal(a) | IrExpr::Not(a) | IrExpr::Unary(_, a) => {
+            check_var_div_rhs(a, var)
+        }
+        IrExpr::Bin(_, a, b) => {
+            let (c1, b1) = check_var_div_rhs(a, var);
+            let (c2, b2) = check_var_div_rhs(b, var);
+            (c1 + c2, b1 || b2)
+        }
+        IrExpr::Cond(c, t, f) => {
+            let (c1, b1) = check_var_div_rhs(c, var);
+            let (c2, b2) = check_var_div_rhs(t, var);
+            let (c3, b3) = check_var_div_rhs(f, var);
+            (c1 + c2 + c3, b1 || b2 || b3)
+        }
+        IrExpr::Let(lv, val, body) => {
+            let (c1, b1) = check_var_div_rhs(val, var);
+            if lv == var {
+                return (c1, true);
+            }
+            let (c2, b2) = check_var_div_rhs(body, var);
+            (c1 + c2, b1 || b2)
+        }
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_var,
+            some_branch,
+        } => {
+            let (c1, b1) = check_var_div_rhs(scrut, var);
+            let (c2, b2) = check_var_div_rhs(none_branch, var);
+            if some_var == var {
+                return (c1 + c2, true);
+            }
+            let (c3, b3) = check_var_div_rhs(some_branch, var);
+            (c1 + c2 + c3, b1 || b2 || b3)
+        }
+        IrExpr::MatchEnum { scrut, arms, .. } => {
+            let (mut cnt, mut bad) = check_var_div_rhs(scrut, var);
+            for (_, ae) in arms {
+                let (c, b) = check_var_div_rhs(ae, var);
+                cnt += c;
+                bad |= b;
+            }
+            (cnt, bad)
+        }
+        IrExpr::RecordLit { base, fields, .. } => {
+            let (mut cnt, mut bad) = base
+                .as_ref()
+                .map_or((0, false), |be| check_var_div_rhs(be, var));
+            for (_, fe) in fields {
+                let (c, b) = check_var_div_rhs(fe, var);
+                cnt += c;
+                bad |= b;
+            }
+            (cnt, bad)
+        }
+        IrExpr::FoldRange {
+            count,
+            init,
+            acc_var,
+            idx_var,
+            step,
+        } => {
+            let (c1, b1) = check_var_div_rhs(count, var);
+            let (c2, b2) = check_var_div_rhs(init, var);
+            if acc_var == var || idx_var == var {
+                return (c1 + c2, true);
+            }
+            let (c3, b3) = check_var_div_rhs(step, var);
+            (c1 + c2 + c3, b1 || b2 || b3)
+        }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            let (c1, b1) = check_var_div_rhs(count, var);
+            if idx_var == var {
+                return (c1, true);
+            }
+            let (c2, b2) = check_var_div_rhs(body, var);
+            (c1 + c2, b1 || b2)
+        }
+        IrExpr::SliceGetOr {
+            slice_var,
+            idx,
+            default,
+        } => {
+            let (c1, b1) = check_var_div_rhs(idx, var);
+            let (c2, b2) = check_var_div_rhs(default, var);
+            (c1 + c2, b1 || b2 || slice_var == var)
+        }
+        IrExpr::RomGetOr { idx, default, .. } => {
+            let (c1, b1) = check_var_div_rhs(idx, var);
+            let (c2, b2) = check_var_div_rhs(default, var);
+            (c1 + c2, b1 || b2)
+        }
+        IrExpr::SliceGetElem { slice_var, idx } => {
+            let (c1, b1) = check_var_div_rhs(idx, var);
+            (c1, b1 || slice_var == var)
+        }
+        IrExpr::Call(_, args) => {
+            let (mut cnt, mut bad) = (0, false);
+            for a in args {
+                let (c, b) = check_var_div_rhs(a, var);
+                cnt += c;
+                bad |= b;
+            }
+            (cnt, bad)
+        }
+    }
+}
+
+fn replace_div_by_var_with_shr(e: &IrExpr, var: &str) -> IrExpr {
+    match e {
+        IrExpr::Bin(BinOp::Div, a, b) if matches!(&**b, IrExpr::Var(v) if v == var) => {
+            IrExpr::Bin(
+                BinOp::Shr,
+                Box::new(replace_div_by_var_with_shr(a, var)),
+                b.clone(),
+            )
+        }
+        IrExpr::Bin(op, a, b) => IrExpr::Bin(
+            *op,
+            Box::new(replace_div_by_var_with_shr(a, var)),
+            Box::new(replace_div_by_var_with_shr(b, var)),
+        ),
+        IrExpr::Field(a, f) => {
+            IrExpr::Field(Box::new(replace_div_by_var_with_shr(a, var)), f.clone())
+        }
+        IrExpr::SomeVal(a) => IrExpr::SomeVal(Box::new(replace_div_by_var_with_shr(a, var))),
+        IrExpr::Not(a) => IrExpr::Not(Box::new(replace_div_by_var_with_shr(a, var))),
+        IrExpr::Unary(u, a) => IrExpr::Unary(*u, Box::new(replace_div_by_var_with_shr(a, var))),
+        IrExpr::Cond(c, t, f) => IrExpr::Cond(
+            Box::new(replace_div_by_var_with_shr(c, var)),
+            Box::new(replace_div_by_var_with_shr(t, var)),
+            Box::new(replace_div_by_var_with_shr(f, var)),
+        ),
+        IrExpr::Let(lv, val, body) => IrExpr::Let(
+            lv.clone(),
+            Box::new(replace_div_by_var_with_shr(val, var)),
+            Box::new(replace_div_by_var_with_shr(body, var)),
+        ),
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_var,
+            some_branch,
+        } => IrExpr::ElimOpt {
+            scrut: Box::new(replace_div_by_var_with_shr(scrut, var)),
+            none_branch: Box::new(replace_div_by_var_with_shr(none_branch, var)),
+            some_var: some_var.clone(),
+            some_branch: Box::new(replace_div_by_var_with_shr(some_branch, var)),
+        },
+        IrExpr::MatchEnum {
+            enum_name,
+            scrut,
+            arms,
+        } => IrExpr::MatchEnum {
+            enum_name: enum_name.clone(),
+            scrut: Box::new(replace_div_by_var_with_shr(scrut, var)),
+            arms: arms
+                .iter()
+                .map(|(vn, ae)| (vn.clone(), replace_div_by_var_with_shr(ae, var)))
+                .collect(),
+        },
+        IrExpr::RecordLit {
+            rec_name,
+            base,
+            fields,
+        } => IrExpr::RecordLit {
+            rec_name: rec_name.clone(),
+            base: base
+                .as_ref()
+                .map(|be| Box::new(replace_div_by_var_with_shr(be, var))),
+            fields: fields
+                .iter()
+                .map(|(fnm, fe)| (fnm.clone(), replace_div_by_var_with_shr(fe, var)))
+                .collect(),
+        },
+        IrExpr::FoldRange {
+            count,
+            init,
+            acc_var,
+            idx_var,
+            step,
+        } => IrExpr::FoldRange {
+            count: Box::new(replace_div_by_var_with_shr(count, var)),
+            init: Box::new(replace_div_by_var_with_shr(init, var)),
+            acc_var: acc_var.clone(),
+            idx_var: idx_var.clone(),
+            step: Box::new(replace_div_by_var_with_shr(step, var)),
+        },
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => IrExpr::TabulateRange {
+            count: Box::new(replace_div_by_var_with_shr(count, var)),
+            idx_var: idx_var.clone(),
+            body: Box::new(replace_div_by_var_with_shr(body, var)),
+        },
+        IrExpr::SliceGetOr {
+            slice_var,
+            idx,
+            default,
+        } => IrExpr::SliceGetOr {
+            slice_var: slice_var.clone(),
+            idx: Box::new(replace_div_by_var_with_shr(idx, var)),
+            default: Box::new(replace_div_by_var_with_shr(default, var)),
+        },
+        IrExpr::RomGetOr {
+            table,
+            idx,
+            default,
+        } => IrExpr::RomGetOr {
+            table: table.clone(),
+            idx: Box::new(replace_div_by_var_with_shr(idx, var)),
+            default: Box::new(replace_div_by_var_with_shr(default, var)),
+        },
+        IrExpr::SliceGetElem { slice_var, idx } => IrExpr::SliceGetElem {
+            slice_var: slice_var.clone(),
+            idx: Box::new(replace_div_by_var_with_shr(idx, var)),
+        },
+        IrExpr::Call(fnm, args) => IrExpr::Call(
+            fnm.clone(),
+            args.iter()
+                .map(|a| replace_div_by_var_with_shr(a, var))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn strength_reduce_expr(
+    e: &IrExpr,
+    word_bits: u32,
+    word_max: u64,
+    proved_word_bounds: bool,
+    let_masks: &BTreeMap<String, u64>,
+    fn_ret_masks: &BTreeMap<String, u64>,
+) -> IrExpr {
+    match e {
+        IrExpr::Let(v, val, body) => {
+            if matches!(&**val, IrExpr::Cond(..))
+                && let Some(log2_raw) = try_log2_tree(val, word_bits)
+            {
+                let (uses, bad) = check_var_div_rhs(body, v);
+                if uses > 0 && !bad {
+                    let s_log2 = strength_reduce_expr(
+                        &log2_raw,
+                        word_bits,
+                        word_max,
+                        proved_word_bounds,
+                        let_masks,
+                        fn_ret_masks,
+                    );
+                    let vmask =
+                        possible_ones_mask(&s_log2, word_bits, word_max, let_masks, fn_ret_masks);
+                    let mut inner_masks = let_masks.clone();
+                    inner_masks.insert(v.clone(), vmask);
+                    let body_shr = replace_div_by_var_with_shr(body, v);
+                    let s_body = strength_reduce_expr(
+                        &body_shr,
+                        word_bits,
+                        word_max,
+                        proved_word_bounds,
+                        &inner_masks,
+                        fn_ret_masks,
+                    );
+                    return IrExpr::Let(v.clone(), Box::new(s_log2), Box::new(s_body));
+                }
+            }
+            let sval = strength_reduce_expr(
+                val,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            );
+            let vmask = possible_ones_mask(&sval, word_bits, word_max, let_masks, fn_ret_masks);
+            let mut inner_masks = let_masks.clone();
+            inner_masks.insert(v.clone(), vmask);
+            let sbody = strength_reduce_expr(
+                body,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                &inner_masks,
+                fn_ret_masks,
+            );
+            IrExpr::Let(v.clone(), Box::new(sval), Box::new(sbody))
+        }
+        IrExpr::Bin(op, a, b) => {
+            let sa = strength_reduce_expr(
+                a,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            );
+            let sb = strength_reduce_expr(
+                b,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            );
+            match *op {
+                BinOp::Div => {
+                    if sb == IrExpr::NatLit(1) {
+                        return sa;
+                    }
+                    if let IrExpr::NatLit(c) = sb
+                        && c > 1
+                        && c.is_power_of_two()
+                        && c.trailing_zeros() < word_bits
+                    {
+                        return IrExpr::Bin(
+                            BinOp::Shr,
+                            Box::new(sa),
+                            Box::new(IrExpr::NatLit(c.trailing_zeros() as u64)),
+                        );
+                    }
+                    if matches!(sb, IrExpr::Cond(..))
+                        && let Some(log2_sb) = try_log2_tree(&sb, word_bits)
+                    {
+                        return IrExpr::Bin(BinOp::Shr, Box::new(sa), Box::new(log2_sb));
+                    }
+                    IrExpr::Bin(BinOp::Div, Box::new(sa), Box::new(sb))
+                }
+                BinOp::Mod => {
+                    if sb == IrExpr::NatLit(1) {
+                        return IrExpr::Bin(
+                            BinOp::BitAnd,
+                            Box::new(sa),
+                            Box::new(IrExpr::NatLit(0)),
+                        );
+                    }
+                    if let IrExpr::NatLit(c) = sb
+                        && c > 1
+                        && c.is_power_of_two()
+                        && c.trailing_zeros() < word_bits
+                    {
+                        return IrExpr::Bin(
+                            BinOp::BitAnd,
+                            Box::new(sa),
+                            Box::new(IrExpr::NatLit(c - 1)),
+                        );
+                    }
+                    IrExpr::Bin(BinOp::Mod, Box::new(sa), Box::new(sb))
+                }
+                BinOp::Mul => {
+                    let pow2_pair = match (&sa, &sb) {
+                        (_, IrExpr::NatLit(c)) if *c >= 1 && c.is_power_of_two() => {
+                            Some((&sa, *c))
+                        }
+                        (IrExpr::NatLit(c), _) if *c >= 1 && c.is_power_of_two() => {
+                            Some((&sb, *c))
+                        }
+                        _ => None,
+                    };
+                    if let Some((other, c)) = pow2_pair {
+                        if c == 1 {
+                            return other.clone();
+                        }
+                        let k = c.trailing_zeros();
+                        if k < word_bits {
+                            let omask = possible_ones_mask(
+                                other,
+                                word_bits,
+                                word_max,
+                                let_masks,
+                                fn_ret_masks,
+                            );
+                            let mask_no_overflow = (omask >> (word_bits - k)) == 0;
+                            if proved_word_bounds || mask_no_overflow {
+                                return IrExpr::Bin(
+                                    BinOp::WrapShl,
+                                    Box::new(other.clone()),
+                                    Box::new(IrExpr::NatLit(k as u64)),
+                                );
+                            }
+                        }
+                    }
+                    IrExpr::Bin(BinOp::Mul, Box::new(sa), Box::new(sb))
+                }
+                BinOp::Add | BinOp::WrapAdd => {
+                    let ma =
+                        possible_ones_mask(&sa, word_bits, word_max, let_masks, fn_ret_masks);
+                    let mb =
+                        possible_ones_mask(&sb, word_bits, word_max, let_masks, fn_ret_masks);
+                    if (ma & mb) == 0 {
+                        return IrExpr::Bin(BinOp::BitOr, Box::new(sa), Box::new(sb));
+                    }
+                    IrExpr::Bin(*op, Box::new(sa), Box::new(sb))
+                }
+                other_op => IrExpr::Bin(other_op, Box::new(sa), Box::new(sb)),
+            }
+        }
+        IrExpr::Field(a, f) => IrExpr::Field(
+            Box::new(strength_reduce_expr(
+                a,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+            f.clone(),
+        ),
+        IrExpr::SomeVal(a) => IrExpr::SomeVal(Box::new(strength_reduce_expr(
+            a,
+            word_bits,
+            word_max,
+            proved_word_bounds,
+            let_masks,
+            fn_ret_masks,
+        ))),
+        IrExpr::Not(a) => IrExpr::Not(Box::new(strength_reduce_expr(
+            a,
+            word_bits,
+            word_max,
+            proved_word_bounds,
+            let_masks,
+            fn_ret_masks,
+        ))),
+        IrExpr::Unary(u, a) => IrExpr::Unary(
+            *u,
+            Box::new(strength_reduce_expr(
+                a,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+        ),
+        IrExpr::Cond(c, t, f) => IrExpr::Cond(
+            Box::new(strength_reduce_expr(
+                c,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+            Box::new(strength_reduce_expr(
+                t,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+            Box::new(strength_reduce_expr(
+                f,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+        ),
+        IrExpr::ElimOpt {
+            scrut,
+            none_branch,
+            some_var,
+            some_branch,
+        } => {
+            let mut inner = let_masks.clone();
+            inner.remove(some_var);
+            IrExpr::ElimOpt {
+                scrut: Box::new(strength_reduce_expr(
+                    scrut,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    let_masks,
+                    fn_ret_masks,
+                )),
+                none_branch: Box::new(strength_reduce_expr(
+                    none_branch,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    let_masks,
+                    fn_ret_masks,
+                )),
+                some_var: some_var.clone(),
+                some_branch: Box::new(strength_reduce_expr(
+                    some_branch,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    &inner,
+                    fn_ret_masks,
+                )),
+            }
+        }
+        IrExpr::MatchEnum {
+            enum_name,
+            scrut,
+            arms,
+        } => IrExpr::MatchEnum {
+            enum_name: enum_name.clone(),
+            scrut: Box::new(strength_reduce_expr(
+                scrut,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+            arms: arms
+                .iter()
+                .map(|(vn, ae)| {
+                    (
+                        vn.clone(),
+                        strength_reduce_expr(
+                            ae,
+                            word_bits,
+                            word_max,
+                            proved_word_bounds,
+                            let_masks,
+                            fn_ret_masks,
+                        ),
+                    )
+                })
+                .collect(),
+        },
+        IrExpr::RecordLit {
+            rec_name,
+            base,
+            fields,
+        } => IrExpr::RecordLit {
+            rec_name: rec_name.clone(),
+            base: base.as_ref().map(|be| {
+                Box::new(strength_reduce_expr(
+                    be,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    let_masks,
+                    fn_ret_masks,
+                ))
+            }),
+            fields: fields
+                .iter()
+                .map(|(fnm, fe)| {
+                    (
+                        fnm.clone(),
+                        strength_reduce_expr(
+                            fe,
+                            word_bits,
+                            word_max,
+                            proved_word_bounds,
+                            let_masks,
+                            fn_ret_masks,
+                        ),
+                    )
+                })
+                .collect(),
+        },
+        IrExpr::FoldRange {
+            count,
+            init,
+            acc_var,
+            idx_var,
+            step,
+        } => {
+            let mut inner = let_masks.clone();
+            inner.remove(acc_var);
+            inner.remove(idx_var);
+            IrExpr::FoldRange {
+                count: Box::new(strength_reduce_expr(
+                    count,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    let_masks,
+                    fn_ret_masks,
+                )),
+                init: Box::new(strength_reduce_expr(
+                    init,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    let_masks,
+                    fn_ret_masks,
+                )),
+                acc_var: acc_var.clone(),
+                idx_var: idx_var.clone(),
+                step: Box::new(strength_reduce_expr(
+                    step,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    &inner,
+                    fn_ret_masks,
+                )),
+            }
+        }
+        IrExpr::TabulateRange {
+            count,
+            idx_var,
+            body,
+        } => {
+            let mut inner = let_masks.clone();
+            inner.remove(idx_var);
+            IrExpr::TabulateRange {
+                count: Box::new(strength_reduce_expr(
+                    count,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    let_masks,
+                    fn_ret_masks,
+                )),
+                idx_var: idx_var.clone(),
+                body: Box::new(strength_reduce_expr(
+                    body,
+                    word_bits,
+                    word_max,
+                    proved_word_bounds,
+                    &inner,
+                    fn_ret_masks,
+                )),
+            }
+        }
+        IrExpr::SliceGetOr {
+            slice_var,
+            idx,
+            default,
+        } => IrExpr::SliceGetOr {
+            slice_var: slice_var.clone(),
+            idx: Box::new(strength_reduce_expr(
+                idx,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+            default: Box::new(strength_reduce_expr(
+                default,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+        },
+        IrExpr::RomGetOr {
+            table,
+            idx,
+            default,
+        } => IrExpr::RomGetOr {
+            table: table.clone(),
+            idx: Box::new(strength_reduce_expr(
+                idx,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+            default: Box::new(strength_reduce_expr(
+                default,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+        },
+        IrExpr::SliceGetElem { slice_var, idx } => IrExpr::SliceGetElem {
+            slice_var: slice_var.clone(),
+            idx: Box::new(strength_reduce_expr(
+                idx,
+                word_bits,
+                word_max,
+                proved_word_bounds,
+                let_masks,
+                fn_ret_masks,
+            )),
+        },
+        IrExpr::Call(fnm, args) => IrExpr::Call(
+            fnm.clone(),
+            args.iter()
+                .map(|a| {
+                    strength_reduce_expr(
+                        a,
+                        word_bits,
+                        word_max,
+                        proved_word_bounds,
+                        let_masks,
+                        fn_ret_masks,
+                    )
+                })
+                .collect(),
+        ),
+        IrExpr::NatLit(_)
+        | IrExpr::BoolLit(_)
+        | IrExpr::Var(_)
+        | IrExpr::NoneLit(_)
+        | IrExpr::EnumLit { .. }
+        | IrExpr::SliceLen(_) => e.clone(),
+    }
+}
+
 fn promote_byte_slices(ir: &mut IrModule, manifest: &mut Manifest, max_input: u64, word_bits: u32) {
     let rom_max: BTreeMap<String, u128> = ir
         .rom_tables
@@ -2490,12 +3352,12 @@ pub(crate) fn emit_rust(
             out.push_str(
                 "#[inline]\nfn rg_shr(a: Word, k: Word) -> Word {\n    if k >= Word::BITS as Word { 0 } else { a >> (k as u32) }\n}\n\n",
             );
-            if ir_uses_wrap_shl(ir) {
-                out.push_str(
-                    "#[inline]\nfn rg_wshl(a: Word, k: Word) -> Word {\n    if k >= Word::BITS as Word { 0 } else { a << (k as u32) }\n}\n\n",
-                );
-            }
         }
+    }
+    if ir_uses_wrap_shl(ir) && proved_bounds.is_none() {
+        out.push_str(
+            "#[inline]\nfn rg_wshl(a: Word, k: Word) -> Word {\n    if k >= Word::BITS as Word { 0 } else { a << (k as u32) }\n}\n\n",
+        );
     }
     if ir_uses_sext(ir) {
         out.push_str(&format!(
@@ -2690,8 +3552,16 @@ fn emit_rust_expr(e: &IrExpr, proved_oob: bool, byte_params: &BTreeSet<String>) 
                 BinOp::WrapAdd => format!("({la}).wrapping_add({lb})"),
                 BinOp::WrapMul => format!("({la}).wrapping_mul({lb})"),
                 BinOp::WrapShl => {
-                    if proved_oob {
-                        format!("(({la}) << (({lb}) as u32))")
+                    if let IrExpr::NatLit(k) = &**b
+                        && *k < 32
+                    {
+                        format!("(({la}) << {k}u32)")
+                    } else if proved_oob {
+                        if let IrExpr::NatLit(k) = &**b {
+                            format!("(({la}) << {k}u32)")
+                        } else {
+                            format!("(({la}) << (({lb}) as u32))")
+                        }
                     } else {
                         format!("rg_wshl({la}, {lb})")
                     }
@@ -2699,8 +3569,32 @@ fn emit_rust_expr(e: &IrExpr, proved_oob: bool, byte_params: &BTreeSet<String>) 
                 BinOp::BitAnd => format!("(({la}) & ({lb}))"),
                 BinOp::BitOr => format!("(({la}) | ({lb}))"),
                 BinOp::BitXor => format!("(({la}) ^ ({lb}))"),
-                BinOp::Shl => format!("rg_shl({la}, {lb})"),
-                BinOp::Shr => format!("rg_shr({la}, {lb})"),
+                BinOp::Shl => {
+                    if proved_oob {
+                        if let IrExpr::NatLit(k) = &**b {
+                            format!("(({la}) << {k}u32)")
+                        } else {
+                            format!("(({la}) << (({lb}) as u32))")
+                        }
+                    } else {
+                        format!("rg_shl({la}, {lb})")
+                    }
+                }
+                BinOp::Shr => {
+                    if let IrExpr::NatLit(k) = &**b
+                        && *k < 32
+                    {
+                        format!("(({la}) >> {k}u32)")
+                    } else if proved_oob {
+                        if let IrExpr::NatLit(k) = &**b {
+                            format!("(({la}) >> {k}u32)")
+                        } else {
+                            format!("(({la}) >> ({lb}))")
+                        }
+                    } else {
+                        format!("rg_shr({la}, {lb})")
+                    }
+                }
                 BinOp::And => format!("(({la}) && ({lb}))"),
                 BinOp::Or => format!("(({la}) || ({lb}))"),
                 BinOp::Eq => format!("(({la}) == ({lb}))"),
@@ -3866,8 +4760,16 @@ fn emit_c_expr(
                 BinOp::WrapAdd => format!("((rg_word_t)(({la}) + ({lb})))"),
                 BinOp::WrapMul => format!("((rg_word_t)(({la}) * ({lb})))"),
                 BinOp::WrapShl => {
-                    if proved_oob {
-                        format!("((rg_word_t)(({la}) << ({lb})))")
+                    if let IrExpr::NatLit(k) = &**b
+                        && *k < 32
+                    {
+                        format!("((rg_word_t)(({la}) << {k}U))")
+                    } else if proved_oob {
+                        if let IrExpr::NatLit(k) = &**b {
+                            format!("((rg_word_t)(({la}) << {k}U))")
+                        } else {
+                            format!("((rg_word_t)(({la}) << ({lb})))")
+                        }
                     } else {
                         format!("rg_wshl({la}, {lb})")
                     }
@@ -3875,8 +4777,32 @@ fn emit_c_expr(
                 BinOp::BitAnd => format!("(({la}) & ({lb}))"),
                 BinOp::BitOr => format!("(({la}) | ({lb}))"),
                 BinOp::BitXor => format!("(({la}) ^ ({lb}))"),
-                BinOp::Shl => format!("rg_shl({la}, {lb})"),
-                BinOp::Shr => format!("rg_shr({la}, {lb})"),
+                BinOp::Shl => {
+                    if proved_oob {
+                        if let IrExpr::NatLit(k) = &**b {
+                            format!("((rg_word_t)(({la}) << {k}U))")
+                        } else {
+                            format!("((rg_word_t)(({la}) << ({lb})))")
+                        }
+                    } else {
+                        format!("rg_shl({la}, {lb})")
+                    }
+                }
+                BinOp::Shr => {
+                    if let IrExpr::NatLit(k) = &**b
+                        && *k < 32
+                    {
+                        format!("(({la}) >> {k}U)")
+                    } else if proved_oob {
+                        if let IrExpr::NatLit(k) = &**b {
+                            format!("(({la}) >> {k}U)")
+                        } else {
+                            format!("(({la}) >> ({lb}))")
+                        }
+                    } else {
+                        format!("rg_shr({la}, {lb})")
+                    }
+                }
                 BinOp::And => format!("(({la}) && ({lb}))"),
                 BinOp::Or => format!("(({la}) || ({lb}))"),
                 BinOp::Eq => format!("(({la}) == ({lb}))"),
@@ -8814,4 +9740,140 @@ fn build_wb_module_with_minimal_imports(theorems_src: &str, ir: &IrModule) -> St
     }
 
     format!("{header}\n{theorems_src}")
+}
+
+#[cfg(test)]
+mod strength_reduction_tests {
+    use super::*;
+
+    fn mk_module(fns: Vec<IrFn>) -> IrModule {
+        IrModule {
+            impl_mod: "test_sr.Impl".to_string(),
+            enums: Vec::new(),
+            enum_origins: BTreeMap::new(),
+            records: Vec::new(),
+            rec_origins: BTreeMap::new(),
+            rom_tables: Vec::new(),
+            fns,
+            skipped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn lowers_q3_pack_unpack_to_shifts_masks_and_disjoint_ors() {
+        // pack_q3_b0(c0, c1, c2, c3) = (c0 % 4) + 4*(c1 % 4) + 16*(c2 % 4) + 64*(c3 % 4)
+        let arities = BTreeMap::new();
+        let recs = BTreeMap::new();
+        let pack_body = ExprParser::new(
+            "(c0 % 4) + (4 * (c1 % 4)) + (16 * (c2 % 4)) + (64 * (c3 % 4))",
+            &arities,
+            &recs,
+        )
+        .parse_expr()
+        .expect("parse pack_q3_b0");
+
+        let unpack_body = ExprParser::new(
+            "let div_lo = cond (eqb (j % 4) 0) 1 (cond (eqb (j % 4) 1) 4 (cond (eqb (j % 4) 2) 16 64)) in let lo = (b0 / div_lo) % 4 in let hi = (b2 / 16) % 2 in lo + (4 * hi)",
+            &arities,
+            &recs,
+        )
+        .parse_expr()
+        .expect("parse unpack_q3");
+
+        let mut ir = mk_module(vec![
+            IrFn {
+                name: "pack_q3_b0".to_string(),
+                params: vec![
+                    ("c0".to_string(), IrType::Nat),
+                    ("c1".to_string(), IrType::Nat),
+                    ("c2".to_string(), IrType::Nat),
+                    ("c3".to_string(), IrType::Nat),
+                ],
+                ret: IrType::Nat,
+                body: pack_body,
+            },
+            IrFn {
+                name: "unpack_q3_sample".to_string(),
+                params: vec![
+                    ("b0".to_string(), IrType::Nat),
+                    ("b2".to_string(), IrType::Nat),
+                    ("j".to_string(), IrType::Nat),
+                ],
+                ret: IrType::Nat,
+                body: unpack_body,
+            },
+        ]);
+
+        // Even WITHOUT `proved_word_bounds`, masked shifts and disjoint-mask sums are overflow-free!
+        specialize_bitwise_strength_reduction(&mut ir, 64, false);
+
+        let c_code = emit_c_or_metal(
+            &ir,
+            64,
+            true,
+            Some((0, 65535)),
+            ContractMode::None,
+            65535,
+            &BTreeMap::new(),
+        );
+        let rs_code = emit_rust(
+            &ir,
+            64,
+            Some((0, 65535)),
+            ContractMode::None,
+            65535,
+            &BTreeMap::new(),
+        );
+
+        let pack_section = c_code
+            .split("pack_q3_b0(")
+            .nth(1)
+            .expect("pack_q3_b0 in C/Metal");
+        assert!(
+            !pack_section.contains("rg_div(")
+                && !pack_section.contains("rg_mod(")
+                && !pack_section.contains("rg_mul(")
+                && !pack_section.contains("rg_add("),
+            "expected pure shifts/masks/ORs, got:\n{pack_section}"
+        );
+        assert!(pack_section.contains(" & ") && pack_section.contains(" | ") && pack_section.contains(" << "));
+
+        let rs_fns = rs_code
+            .split("pub fn pack_q3_b0")
+            .nth(1)
+            .expect("pack_q3_b0 in Rust");
+        assert!(
+            !rs_fns.contains("rg_div(")
+                && !rs_fns.contains("rg_mod(")
+                && !rs_fns.contains("rg_mul(")
+                && !rs_fns.contains("rg_add("),
+            "expected pure shifts/masks/ORs in Rust, got:\n{rs_fns}"
+        );
+    }
+
+    #[test]
+    fn preserves_overflow_checked_mul_and_overlapping_add_without_word_bounds() {
+        let arities = BTreeMap::new();
+        let recs = BTreeMap::new();
+        // Overlapping bits `(x % 4) + (y % 2)` (`0x3 & 0x1 != 0`) and unmasked `x * 16` without proved bounds:
+        let overlap_body = ExprParser::new("(x % 4) + (y % 2) + (x * 16)", &arities, &recs)
+            .parse_expr()
+            .expect("parse overlap");
+        let mut ir = mk_module(vec![IrFn {
+            name: "overlap".to_string(),
+            params: vec![
+                ("x".to_string(), IrType::Nat),
+                ("y".to_string(), IrType::Nat),
+            ],
+            ret: IrType::Nat,
+            body: overlap_body,
+        }]);
+        specialize_bitwise_strength_reduction(&mut ir, 32, false);
+        let rs_code = emit_rust(&ir, 32, None, ContractMode::None, 1024, &BTreeMap::new());
+        let body_s = rs_code.split("pub fn overlap").nth(1).unwrap();
+        assert!(
+            body_s.contains("rg_add(") && body_s.contains("rg_mul("),
+            "unproved overlapping add / unmasked mul must keep checked rg_add/rg_mul:\n{body_s}"
+        );
+    }
 }
