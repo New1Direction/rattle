@@ -16,6 +16,8 @@ echo "==> Extracting proved 32-bit artifacts (Rust, C11, Metal, Python)..."
 
 # 1. C11 Benchmark: Extracted Verified C11 (`-O3`) vs Handwritten Idiomatic C11 (`-O3`)
 cat > "$BDIR/bench_c.c" <<'EOF'
+/* clock_gettime and CLOCK_MONOTONIC are POSIX; glibc hides them under -std=c11. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
