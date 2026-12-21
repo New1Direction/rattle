@@ -109,6 +109,8 @@ fi
 
 echo "[5/8] 256-Entry ROM Table CRC-32 C11 Throughput Benchmark (-O3)"
 cat > "$OUT_DIR/bench_crc.c" <<'EOF'
+/* clock_gettime and CLOCK_MONOTONIC are POSIX; glibc hides them under -std=c11. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdint.h>
 #include <time.h>
